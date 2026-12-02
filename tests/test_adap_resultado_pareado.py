@@ -271,6 +271,17 @@ def test_ranking_exclui_adap_por_constante():
     assert [x["id"] for x in out] == ["r1"]
 
 
+def test_ranking_exclui_adap_no_formato_da_rota_e_renumera():
+    ranking = [
+        {"posicao": 1, "descricao": "A", "aluno": {"id": "a1"}},
+        {"posicao": 2, "descricao": "R1", "aluno": {"id": "r1"}},
+        {"posicao": 3, "descricao": "R2", "aluno": {"id": "r2"}},
+    ]
+    out = filter_ranking_excluding_adap(ranking, {"a1"})
+    assert [(x["posicao"], x["aluno"]["id"]) for x in out] == [(1, "r1"), (2, "r2")]
+    assert ranking[1]["posicao"] == 2
+
+
 def test_pendentes_recebem_marca_adap():
     pendentes = [{"id": "a1", "nome": "Aluno"}]
     adap_valid = {

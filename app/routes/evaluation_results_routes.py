@@ -1315,21 +1315,35 @@ def listar_avaliacoes():
 
         tabela_adap_payload = None
         if avaliacao and avaliacao.lower() != 'all':
+            ranking_central = _ranking_pelo_resultado_escopo(scope_info)
             if grupo_ctx:
                 tabela_detalhada = _gerar_tabela_detalhada_grupo(
                     grupo_ctx.test_ids, scope_info, nivel_granularidade, user, restrict_class_ids
                 )
-                ranking_alunos = _calcular_ranking_global_grupo(
-                    grupo_ctx.test_ids, scope_info, nivel_granularidade, user, restrict_class_ids
-                )
+                if not ranking_central:
+                    ranking_alunos = _calcular_ranking_global_grupo(
+                        grupo_ctx.test_ids, scope_info, nivel_granularidade, user, restrict_class_ids
+                    )
             else:
                 tabela_detalhada = _gerar_tabela_detalhada_por_disciplina(
                     avaliacao, scope_info, nivel_granularidade, user, restrict_class_ids
                 )
 
-                ranking_alunos = _calcular_ranking_global_alunos(
-                    avaliacao, scope_info, nivel_granularidade, user, restrict_class_ids
+                if not ranking_central:
+                    ranking_alunos = _calcular_ranking_global_alunos(
+                        avaliacao, scope_info, nivel_granularidade, user, restrict_class_ids
+                    )
+            if ranking_central:
+                ranking_test_ids = (
+                    list(grupo_ctx.test_ids) if grupo_ctx else (avaliacao_ids or [avaliacao])[:1]
                 )
+                try:
+                    ranking_alunos = _calcular_ranking_resultado_escopo(
+                        ranking_test_ids, scope_info, nivel_granularidade, user, restrict_class_ids
+                    )
+                except Exception:
+                    logging.error("Erro ao calcular ranking pelo ResultadoEscopo", exc_info=True)
+                    ranking_alunos = []
             if isinstance(scope_info, dict) and scope_info.get("adap_pareamento"):
                 tabela_adap_payload = _montar_tabela_adap_para_resposta(
                     avaliacao_ids[0] if avaliacao_ids else avaliacao,
@@ -1338,11 +1352,9 @@ def listar_avaliacoes():
                     user,
                     restrict_class_ids,
                     tabela_detalhada,
-                    ranking_alunos,
                 )
                 if isinstance(tabela_adap_payload, dict):
                     tabela_detalhada = tabela_adap_payload.get("tabela_detalhada", tabela_detalhada)
-                    ranking_alunos = tabela_adap_payload.get("ranking", ranking_alunos)
                     tabela_adap_payload = tabela_adap_payload.get("tabela_adap", [])
         
         periodo_raw_clean = (str(periodo_raw).strip() if periodo_raw and str(periodo_raw).strip() else None)
@@ -8990,17 +9002,15 @@ def _montar_tabela_adap_para_resposta(
     user: Dict,
     restrict_class_ids: Optional[Set[Any]],
     tabela_detalhada: Dict[str, Any],
-    ranking_alunos: List[Dict[str, Any]],
 ) -> Dict[str, Any]:
     """
-    Monta ``tabela_adap``, remove ADAP 1/2 da tabela detalhada (questões da regular)
-    e do ranking (conforme ADAP_INCLUDED_IN_RANKING). Falhas → log e payload inalterado.
+    Monta ``tabela_adap`` e remove ADAP 1/2 da tabela detalhada (questões da regular).
+    O ranking vem pronto do ResultadoEscopo. Falhas → log e payload inalterado.
     """
     try:
         from app.services.adap_resultado_pareado import (
             apply_pareamento_to_universe,
             build_tabela_adap_rows,
-            filter_ranking_excluding_adap,
             scope_wants_adap_pareamento,
         )
         from app.services.evaluation_result_snapshot import (
@@ -9011,7 +9021,6 @@ def _montar_tabela_adap_para_resposta(
         if not scope_wants_adap_pareamento(scope_info):
             return {
                 "tabela_detalhada": tabela_detalhada,
-                "ranking": ranking_alunos,
                 "tabela_adap": [],
             }
 
@@ -9065,10 +9074,8 @@ def _montar_tabela_adap_para_resposta(
                 students_by_id[str(s.id)] = s
 
         tabela_adap = build_tabela_adap_rows(students_by_id, adap_valid)
-        ranking = filter_ranking_excluding_adap(ranking_alunos or [], adap_ids)
         return {
             "tabela_detalhada": nova_tabela,
-            "ranking": ranking,
             "tabela_adap": tabela_adap,
         }
     except Exception as exc:
@@ -9080,7 +9087,6 @@ def _montar_tabela_adap_para_resposta(
         )
         return {
             "tabela_detalhada": tabela_detalhada,
-            "ranking": ranking_alunos,
             "tabela_adap": [],
         }
 
@@ -10181,6 +10187,101 @@ def _calcular_ranking_global_grupo(
             "descricao": descricao_ranking,
             "aluno": aluno,
         })
+    return ranking_final
+
+
+def _ranking_pelo_resultado_escopo(scope_info: Optional[Dict]) -> bool:
+    """Com o parâmetro ``alunos`` (pareamento ADAP), o ranking vem do ResultadoEscopo."""
+    return isinstance(scope_info, dict) and bool(scope_info.get("adap_pareamento"))
+
+
+def _calcular_ranking_resultado_escopo(
+    test_ids: List[str],
+    scope_info: Dict,
+    nivel_granularidade: str,
+    user: Dict,
+    restrict_class_ids: Optional[Set[Any]] = None,
+) -> List[Dict]:
+    """
+    Ranking individual do ``ResultadoEscopo.ranking_alunos`` (seleção, ADAP, completos
+    e ordem são do serviço). Aqui só o universo do recorte e a formatação da linha.
+    """
+    from app.services.alunos_resultado_filtro import aplicar_universo_alunos
+    from app.services.evaluation_result_snapshot import (
+        class_ids_for_evaluation_in_scope,
+        prefetch_placement_from_results,
+        query_evaluation_results_for_stats,
+        resolve_participant_display_context,
+    )
+    from app.services.resultado_escopo import ranking_alunos
+
+    ids = [str(t) for t in (test_ids or []) if t]
+    if not ids:
+        return []
+
+    escopo_calculo = _determinar_escopo_calculo(scope_info, nivel_granularidade)
+    alunos_filtro = (scope_info or {}).get("alunos") or "todos"
+    base_students = _obter_alunos_base_escopo_relatorio(
+        escopo_calculo, nivel_granularidade, user, restrict_class_ids
+    )
+    base_ids = [s.id for s in base_students]
+
+    brutos: List[Any] = []
+    for tid in ids:
+        class_ids = class_ids_for_evaluation_in_scope(tid, escopo_calculo, restrict_class_ids)
+        brutos.extend(
+            query_evaluation_results_for_stats([tid], escopo_calculo, class_ids, base_ids).all()
+        )
+    alunos, brutos = aplicar_universo_alunos(base_students, alunos_filtro, brutos)
+    linhas = ranking_alunos(
+        ids,
+        alunos,
+        brutos,
+        alunos=alunos_filtro,
+        tests_info=(scope_info or {}).get("grupo_tests_info") or None,
+    )
+    if not linhas:
+        return []
+
+    students_by_id = {str(s.id): s for s in alunos}
+    schools_by_id, classes_by_id, grades_by_id = prefetch_placement_from_results(linhas)
+    ranking_final = []
+    for posicao, resultado in enumerate(linhas, start=1):
+        ctx = resolve_participant_display_context(
+            students_by_id.get(str(resultado.student_id)),
+            resultado,
+            schools_by_id,
+            classes_by_id,
+            grades_by_id,
+        )
+        aluno_ranking = {
+            "id": str(resultado.student_id),
+            "nome": ctx["nome"],
+            "escola_id": ctx["escola_id"],
+            "escola": ctx["escola"],
+            "serie": ctx["serie"],
+            "turma": ctx["turma"],
+            "shift": ctx["shift"],
+            "contexto_colocacao": ctx["contexto_colocacao"],
+            "total_acertos": int(getattr(resultado, "correct_answers", 0) or 0),
+            "total_respondidas": int(getattr(resultado, "total_questions", 0) or 0),
+            "nota": float(getattr(resultado, "grade", 0) or 0),
+            "proficiencia": format_decimal_two_places(getattr(resultado, "proficiency", 0) or 0),
+            "nivel_proficiencia": getattr(resultado, "classification", None),
+        }
+        participacao = getattr(resultado, "participacao", None)
+        if participacao is not None:
+            aluno_ranking["participacao"] = participacao
+        ranking_final.append(
+            {
+                "posicao": posicao,
+                "descricao": (
+                    f"{aluno_ranking['nome']}, Acertos {aluno_ranking['total_acertos']}, "
+                    f"Nota {aluno_ranking['nota']:.2f}"
+                ),
+                "aluno": aluno_ranking,
+            }
+        )
     return ranking_final
 
 

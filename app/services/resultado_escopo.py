@@ -322,6 +322,134 @@ def carregar(
     )
 
 
+def resultados_validos(
+    test_ids: Sequence[Any],
+    students: Sequence[Any],
+    results: Sequence[Any],
+    *,
+    alunos: str = "todos",
+) -> List[Any]:
+    """
+    Resultados válidos do recorte, um por aluno e prova, com pareamento ADAP.
+
+    Regular usa a prova regular; ADAP 1/2 usa a prova pareada (projetada no
+    ``test_id`` da regular). Inconsistentes e pendentes não entram.
+    ``results`` precisa trazer os resultados regulares crus das provas.
+    """
+    from app.services.resultado_universo import resultados_para_notas
+
+    return resultados_para_notas(
+        [str(t) for t in (test_ids or []) if t],
+        students,
+        results,
+        (alunos or "todos").strip().lower() or "todos",
+        parear=True,
+    )
+
+
+def _mais_recente_por_aluno(rows: Sequence[Any]) -> List[Any]:
+    best: Dict[str, Any] = {}
+    for row in rows or []:
+        sid = str(getattr(row, "student_id", "") or "")
+        if not sid:
+            continue
+        prev = best.get(sid)
+        if prev is None:
+            best[sid] = row
+            continue
+        ts = getattr(row, "calculated_at", None)
+        pts = getattr(prev, "calculated_at", None)
+        if ts and (pts is None or ts > pts):
+            best[sid] = row
+    return list(best.values())
+
+
+def _tests_info_das_provas(ids: Sequence[str]) -> List[Any]:
+    from app.models.test import Test
+    from app.services.evaluation_group_service import build_tests_info
+
+    tests = Test.query.filter(Test.id.in_(list(ids))).all()
+    by_id = {str(t.id): t for t in tests}
+    return build_tests_info([by_id[i] for i in ids if i in by_id])
+
+
+def ranking_alunos_de_validos(
+    test_ids: Sequence[Any],
+    students: Sequence[Any],
+    validos: Sequence[Any],
+    *,
+    alunos: str = "todos",
+    tests_info: Optional[Sequence[Any]] = None,
+    course_name: Optional[str] = None,
+) -> List[Any]:
+    """
+    Ranking individual a partir de resultados já válidos (saída de ``resultados_validos``).
+
+    Regra única para todos os relatórios:
+    - ADAP 1/2 só entram com ``alunos=adap`` (``adap_entra_no_ranking``);
+    - várias provas: uma linha por aluno com todas as provas (completos), GERAL pela
+      média das proficiências (``build_virtual_multidisciplinary_results``);
+    - ordem: nota, proficiência e nome.
+
+    Devolve os resultados ordenados (``EvaluationResult``/projeção ou
+    ``MergedStudentResult`` em pacote). Apresentação fica com o relatório.
+    """
+    from app.services.adap_resultado_pareado import filtrar_resultados_ranking_adap
+    from app.services.evaluation_group_service import build_virtual_multidisciplinary_results
+
+    ids = list(dict.fromkeys(str(t) for t in (test_ids or []) if t))
+    if not ids:
+        return []
+    rows = filtrar_resultados_ranking_adap(validos, students, alunos)
+    rows = [r for r in rows if str(getattr(r, "test_id", "") or "") in set(ids)]
+    if not rows:
+        return []
+
+    if len(ids) > 1:
+        infos = list(tests_info or []) or _tests_info_das_provas(ids)
+        if not course_name:
+            course_name, _ = resolve_contexto_avaliacao(ids, results=rows)
+        linhas = build_virtual_multidisciplinary_results(
+            rows, infos, course_name or "Anos Iniciais", only_complete=True
+        )
+    else:
+        linhas = _mais_recente_por_aluno(rows)
+
+    nomes = {
+        str(getattr(s, "id", "") or ""): str(getattr(s, "name", "") or "")
+        for s in (students or [])
+    }
+    return sorted(
+        linhas,
+        key=lambda r: (
+            -float(getattr(r, "grade", 0) or 0),
+            -float(getattr(r, "proficiency", 0) or 0),
+            nomes.get(str(getattr(r, "student_id", "") or ""), ""),
+        ),
+    )
+
+
+def ranking_alunos(
+    test_ids: Sequence[Any],
+    students: Sequence[Any],
+    results: Sequence[Any],
+    *,
+    alunos: str = "todos",
+    tests_info: Optional[Sequence[Any]] = None,
+    course_name: Optional[str] = None,
+) -> List[Any]:
+    """Ranking individual a partir dos resultados crus (pareia e ordena)."""
+    validos = resultados_validos(test_ids, students, results, alunos=alunos)
+    return ranking_alunos_de_validos(
+        test_ids,
+        students,
+        validos,
+        alunos=alunos,
+        tests_info=tests_info,
+        course_name=course_name,
+    )
+
+
 def indicadores_do_escopo(
     test_ids: Sequence[Any],
     *,

@@ -444,6 +444,36 @@ def enrich_pendentes_com_marca_adap(
     return out
 
 
+def adap_entra_no_ranking(alunos_filtro: Optional[str]) -> bool:
+    """ADAP 1/2 com resultado válido entram no ranking só com ``alunos=adap``."""
+    if ADAP_INCLUDED_IN_RANKING:
+        return True
+    return str(alunos_filtro or "").strip().lower() == "adap"
+
+
+def filtrar_resultados_ranking_adap(
+    results: Sequence[Any],
+    students: Sequence[Any],
+    alunos_filtro: Optional[str],
+) -> List[Any]:
+    """Tira do ranking os resultados de ADAP 1/2 quando o filtro não os inclui."""
+    rows = list(results or [])
+    if adap_entra_no_ranking(alunos_filtro) or not rows:
+        return rows
+    adap_ids = set(adap_students_level_12(students).keys())
+    if not adap_ids:
+        return rows
+    return [row for row in rows if str(getattr(row, "student_id", "") or "") not in adap_ids]
+
+
+def _ranking_row_student_id(row: Dict[str, Any]) -> str:
+    """Linha do ranking: ``{"posicao", "descricao", "aluno": {"id"}}`` (ou id no topo)."""
+    aluno = row.get("aluno")
+    if isinstance(aluno, dict) and aluno.get("id"):
+        return str(aluno.get("id"))
+    return str(row.get("id") or "")
+
+
 def filter_ranking_excluding_adap(
     ranking: Sequence[Dict[str, Any]],
     adap_student_ids: Set[str],
@@ -452,10 +482,14 @@ def filter_ranking_excluding_adap(
         return list(ranking or [])
     if not adap_student_ids:
         return list(ranking or [])
-    return [
+    kept = [
         row
         for row in (ranking or [])
-        if str(row.get("id") or "") not in adap_student_ids
+        if _ranking_row_student_id(row) not in adap_student_ids
+    ]
+    return [
+        {**row, "posicao": posicao} if "posicao" in row else row
+        for posicao, row in enumerate(kept, start=1)
     ]
 
 

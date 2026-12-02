@@ -219,6 +219,7 @@ class EvaluationComparisonService:
             comparisons_start = time.time()
             comparisons = []
             num_comparisons = len(ordered_tests) - 1
+            municipio_escopo = (escopo_calculo or {}).get("municipio_id")
             
             for i in range(num_comparisons):
                 comp_start = time.time()
@@ -236,6 +237,15 @@ class EvaluationComparisonService:
                     test_from,
                     test_to,
                     aggregation_level=aggregation_level,
+                    escopos=(
+                        EvaluationComparisonService._escopo_resultado(
+                            class_ids_by_test.get(test_from.id), municipio_escopo
+                        ),
+                        EvaluationComparisonService._escopo_resultado(
+                            class_ids_by_test.get(test_to.id), municipio_escopo
+                        ),
+                    ),
+                    alunos_filtro=alunos_filtro,
                 )
                 gen_time = time.time() - gen_start
                 
@@ -331,7 +341,14 @@ class EvaluationComparisonService:
                 "total_evaluations": len(ordered_tests),
                 "comparisons": comparisons,
                 "total_comparisons": len(comparisons),
-                "participation": participation_data
+                "participation": participation_data,
+                "media_geral": EvaluationComparisonService._media_geral(
+                    comparisons,
+                    [
+                        EvaluationComparisonService._contexto_teste(test.id, test)
+                        for test in ordered_tests
+                    ],
+                ),
             }
             if series_diferentes:
                 response["series_diferentes"] = True
@@ -396,6 +413,7 @@ class EvaluationComparisonService:
             })
 
         comparisons = []
+        municipio_escopo = (escopo_calculo or {}).get("municipio_id")
         for index in range(len(points) - 1):
             left = points[index]
             right = points[index + 1]
@@ -441,6 +459,15 @@ class EvaluationComparisonService:
                     left.representative_test,
                     right.representative_test,
                     aggregation_level=aggregation_level,
+                    escopos=(
+                        None if left.is_group else EvaluationComparisonService._escopo_resultado(
+                            left.class_ids, municipio_escopo
+                        ),
+                        None if right.is_group else EvaluationComparisonService._escopo_resultado(
+                            right.class_ids, municipio_escopo
+                        ),
+                    ),
+                    alunos_filtro=alunos_filtro,
                 ),
                 "subject_comparison": subject_comparison,
                 "skills_comparison": skills_comparison,
@@ -471,7 +498,56 @@ class EvaluationComparisonService:
             "comparisons": comparisons,
             "total_comparisons": len(comparisons),
             "participation": participation_data,
+            "media_geral": EvaluationComparisonService._media_geral(
+                comparisons,
+                [
+                    EvaluationComparisonService._contexto_teste(point.ids, point.representative_test)
+                    for point in points
+                ],
+            ),
         }
+
+    @staticmethod
+    def _escopo_resultado(class_ids: Optional[List[Any]], municipio_id: Any) -> Dict[str, Any]:
+        """Recorte do ``ResultadoEscopo`` para uma avaliação; sem turmas = todas as aplicadas."""
+        return {"class_ids": list(class_ids) if class_ids else None, "municipio_id": municipio_id}
+
+    @staticmethod
+    def _contexto_teste(test_ids: Any, test: Optional[Test]) -> Tuple[str, Optional[bool]]:
+        """``(course_name, has_matematica)`` da avaliação (ou do grupo) pelo contexto canônico."""
+        from app.services.contexto_avaliacao import resolve_contexto_avaliacao
+
+        ids = test_ids if isinstance(test_ids, (list, tuple)) else [test_ids]
+        try:
+            _course, has_matematica = resolve_contexto_avaliacao(ids)
+        except Exception:
+            has_matematica = None
+        return EvaluationComparisonService._course_name_for_test(test), has_matematica
+
+    @staticmethod
+    def _media_geral(
+        comparisons: List[Dict[str, Any]],
+        contextos: List[Tuple[str, Optional[bool]]],
+    ) -> Optional[Dict[str, Any]]:
+        """Média GERAL entre todas as avaliações, a partir da proficiência de cada uma.
+
+        ``contextos[i]`` é o ``(course_name, has_matematica)`` da avaliação de ordem ``i+1``.
+        """
+        from app.utils.school_equal_weight_means import media_entre_avaliacoes
+
+        proficiencias: Dict[int, float] = {}
+        for index, comparison in enumerate(comparisons or []):
+            prof = (comparison.get("general_comparison") or {}).get("average_proficiency") or {}
+            if prof.get("evaluation_1") is not None:
+                proficiencias.setdefault(index, float(prof["evaluation_1"]))
+            if prof.get("evaluation_2") is not None:
+                proficiencias.setdefault(index + 1, float(prof["evaluation_2"]))
+        pontos = [
+            (proficiencias[index], contexto[0], contexto[1])
+            for index, contexto in enumerate(contextos)
+            if index in proficiencias
+        ]
+        return media_entre_avaliacoes(pontos)
 
     @staticmethod
     def _series_diferentes(grade_infos) -> bool:
@@ -702,8 +778,16 @@ class EvaluationComparisonService:
         test_1: Optional[Test] = None,
         test_2: Optional[Test] = None,
         aggregation_level: str = "municipio",
+        *,
+        escopos: Optional[Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]] = None,
+        alunos_filtro: str = "todos",
     ) -> Dict[str, Any]:
-        """Calcula comparação geral com agregação hierárquica (mesma regra de /avaliacoes)."""
+        """Calcula comparação geral com agregação hierárquica (mesma regra de /avaliacoes).
+
+        ``escopos``: recorte de cada avaliação para o ``ResultadoEscopo``
+        (``class_ids``, ``municipio_id``). ``None`` na posição mantém o valor
+        da agregação local (ex.: ponto mesclado de grupo).
+        """
         try:
             from app.utils.school_equal_weight_means import (
                 hierarchical_mean_grade_and_proficiency,
@@ -734,18 +818,19 @@ class EvaluationComparisonService:
             try:
                 from app.services.resultado_escopo import indicadores_do_escopo, use_resultado_escopo
 
-                for idx, (tid, mg, mp) in enumerate(
+                escopo_1, escopo_2 = escopos or (None, None)
+                for idx, (tid, mg, mp, escopo_teste) in enumerate(
                     (
-                        (getattr(test_1, "id", None), avg_grade_1, avg_proficiency_1),
-                        (getattr(test_2, "id", None), avg_grade_2, avg_proficiency_2),
+                        (getattr(test_1, "id", None), avg_grade_1, avg_proficiency_1, escopo_1),
+                        (getattr(test_2, "id", None), avg_grade_2, avg_proficiency_2, escopo_2),
                     )
                 ):
-                    if not tid:
+                    if not tid or escopo_teste is None:
                         continue
                     payload = indicadores_do_escopo(
                         [tid],
-                        escopo={"nivel": aggregation_level},
-                        alunos="todos",
+                        escopo={**escopo_teste, "nivel": aggregation_level},
+                        alunos=alunos_filtro or "todos",
                         modalidade="online",
                         target_level=aggregation_level,
                         label=f"comparativo_geral_{idx+1}",
@@ -1319,6 +1404,7 @@ class EvaluationComparisonService:
                 grade_id_by_str[gid] = grade_obj.name if grade_obj and grade_obj.name else gid
 
         classes_list.sort(key=lambda item: (item.get("name") or "").lower())
+        EvaluationComparisonService._anexar_professores(classes_list)
 
         grade_names = sorted({name for name in grade_id_by_str.values() if name})
         grade_ids = sorted(grade_id_by_str.keys())
@@ -1356,6 +1442,15 @@ class EvaluationComparisonService:
             "grade_names": grade_names,
             "classes": classes_list,
         }
+
+    @staticmethod
+    def _anexar_professores(classes_list: List[Dict[str, Any]]) -> None:
+        """Preenche ``professores`` em cada turma de ``classes``."""
+        from app.services.professores_turma import professores_por_turma
+
+        por_turma = professores_por_turma(item.get("id") for item in classes_list)
+        for item in classes_list:
+            item["professores"] = por_turma.get(str(item.get("id")), [])
 
     @staticmethod
     def _build_test_evaluation_entry(

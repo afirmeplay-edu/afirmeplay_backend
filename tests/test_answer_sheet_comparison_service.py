@@ -165,12 +165,17 @@ class TestGradeInfoResolution(unittest.TestCase):
             grade=None,
             title="Prova",
         )
-        class_obj = MagicMock(grade_id="grade-uuid-1", id="class-uuid-1", name="Turma A")
-        grade_obj = MagicMock(name="5º Ano")
+        class_obj = MagicMock(grade_id="grade-uuid-1", id="class-uuid-1")
+        class_obj.name = "Turma A"
+        grade_obj = MagicMock()
+        grade_obj.name = "5º Ano"
 
         with patch("app.models.classTest.ClassTest") as mock_ct, patch(
             "app.models.studentClass.Class"
-        ) as mock_class, patch("app.models.grades.Grade") as mock_grade:
+        ) as mock_class, patch("app.models.grades.Grade") as mock_grade, patch(
+            "app.services.professores_turma.professores_por_turma",
+            return_value={"class-uuid-1": [{"id": "t1", "name": "Ana"}]},
+        ):
             mock_ct.query.filter_by.return_value.all.return_value = [
                 MagicMock(class_id="class-uuid-1")
             ]
@@ -184,7 +189,13 @@ class TestGradeInfoResolution(unittest.TestCase):
         self.assertEqual(info["grade_names"], ["5º Ano"])
         self.assertEqual(
             info["classes"],
-            [{"id": "class-uuid-1", "name": "Turma A"}],
+            [
+                {
+                    "id": "class-uuid-1",
+                    "name": "Turma A",
+                    "professores": [{"id": "t1", "name": "Ana"}],
+                }
+            ],
         )
 
 

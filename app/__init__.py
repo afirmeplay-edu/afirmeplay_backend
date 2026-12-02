@@ -16,6 +16,7 @@ import re
 # Importar configuração de logging e alertas Telegram
 from .utils.logging_config import setup_logging
 from .utils.tenant_query_logging import register_tenant_query_logging
+from .utils.resultados_perf import register_resultados_perf
 from .utils.telegram_alert import send_telegram_alert
 
 from app.multitenant.tenant_aware_session import TenantAwareSession
@@ -78,6 +79,8 @@ def create_app():
     jwt.init_app(app)
     migrate.init_app(app, db)
     register_tenant_query_logging(app, db)
+    # Antes do middleware de tenant: o tempo medido inclui a resolução do tenant.
+    register_resultados_perf(app)
 
     # Compressão gzip/brotli em respostas JSON/HTML (redeem mobile, etc.)
     app.config.setdefault("COMPRESS_MIMETYPES", [

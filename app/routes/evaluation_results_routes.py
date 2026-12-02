@@ -86,6 +86,7 @@ from app.models.studentTestOlimpics import StudentTestOlimpics
 from app.models.schoolTeacher import SchoolTeacher
 from app.models.skill import Skill
 from app.utils.tenant_middleware import city_id_to_schema_name, set_search_path, get_current_tenant_context
+from app.utils.resultados_perf import etapa_resultados_perf, instrumentar_resultados_perf
 from app.utils.school_area_type import (
     apply_area_type_to_query,
     apply_area_type_to_scope,
@@ -610,6 +611,7 @@ def get_classification_1000_scale(proficiency_1000: float) -> str:
 # ==================== ENDPOINT 1: GET /avaliacoes ====================
 
 @bp.route('/avaliacoes', methods=['GET'])
+@instrumentar_resultados_perf
 @jwt_required()
 @role_required("admin", "professor", "coordenador", "diretor", "tecadm")
 def listar_avaliacoes():
@@ -640,6 +642,7 @@ def listar_avaliacoes():
     Filtros com valor "all" retornam todos os registros daquele nível dentro do contexto dos filtros anteriores.
     """
     try:
+        etapa_resultados_perf("preparacao_filtros")
         # Garantir que não há transação pendente e limpar a sessão
         try:
             db.session.rollback()
@@ -771,6 +774,7 @@ def listar_avaliacoes():
             }), 400
         
         # Identificar escopo de busca baseado nos filtros aplicados
+        etapa_resultados_perf("escopo")
         try:
             area_type = parse_area_type_filter(request.args.get("tipo_area"))
         except ValueError as ve:
@@ -978,6 +982,7 @@ def listar_avaliacoes():
         
         # Buscar apenas avaliações que foram aplicadas (estão na tabela class_test)
         # Filtradas pelas escolas do escopo selecionado
+        etapa_resultados_perf("vinculos_turma_avaliacao")
         try:
             # Garantir que a sessão está limpa antes de construir a query
             db.session.rollback()
@@ -1252,12 +1257,14 @@ def listar_avaliacoes():
         logging.info(f"nivel_granularidade: {nivel_granularidade}, estado: {estado}, municipio: {municipio}, escola: {escola}, serie: {serie}, turma: {turma}, avaliacao: {avaliacao}")
         
         # Calcular estatísticas consolidadas baseadas no escopo dos filtros
+        etapa_resultados_perf("card_geral")
         estatisticas_consolidadas = _calcular_estatisticas_consolidadas_por_escopo(todas_avaliacoes_escopo, scope_info, nivel_granularidade, user)
         if isinstance(estatisticas_consolidadas, dict):
             estatisticas_consolidadas["participantes_distribuicao"] = estatisticas_consolidadas.get(
                 "alunos_participantes", 0
             )
             # Consolidado por disciplina do mesmo escopo (para evitar o frontend recalcular)
+            etapa_resultados_perf("card_por_disciplina")
             estatisticas_consolidadas["por_disciplina"] = _calcular_estatisticas_gerais_por_disciplina_escopo(
                 todas_avaliacoes_escopo,
                 scope_info,
@@ -1276,12 +1283,14 @@ def listar_avaliacoes():
                 _aplicar_media_geral_das_disciplinas_grupo(estatisticas_consolidadas, scope_info)
         
         # Calcular estatísticas por disciplina
+        etapa_resultados_perf("resultados_por_disciplina")
         resultados_por_disciplina = _calcular_estatisticas_por_disciplina(todas_avaliacoes_escopo, scope_info, nivel_granularidade)
         for disciplina in resultados_por_disciplina or []:
             if isinstance(disciplina, dict):
                 disciplina["participantes_distribuicao"] = disciplina.get("alunos_participantes", 0)
         
         # Agregar linhas no escopo completo; paginar só a apresentação (não cortes por ClassTest).
+        etapa_resultados_perf("resultados_por_escola")
         try:
             db.session.rollback()
             resultados_detalhados_all = _gerar_resultados_detalhados_por_granularidade(
@@ -1299,6 +1308,7 @@ def listar_avaliacoes():
         total_pages = (total + per_page - 1) // per_page if per_page else 1
         
         # Gerar opções dos próximos filtros
+        etapa_resultados_perf("opcoes_filtros")
         opcoes_proximos_filtros = _gerar_opcoes_proximos_filtros(scope_info, nivel_granularidade, user)
         
         # Gerar tabela detalhada por disciplina (apenas se uma avaliação específica for selecionada)
@@ -1317,23 +1327,28 @@ def listar_avaliacoes():
         if avaliacao and avaliacao.lower() != 'all':
             ranking_central = _ranking_pelo_resultado_escopo(scope_info)
             if grupo_ctx:
+                etapa_resultados_perf("tabela_detalhada")
                 tabela_detalhada = _gerar_tabela_detalhada_grupo(
                     grupo_ctx.test_ids, scope_info, nivel_granularidade, user, restrict_class_ids
                 )
                 if not ranking_central:
+                    etapa_resultados_perf("ranking")
                     ranking_alunos = _calcular_ranking_global_grupo(
                         grupo_ctx.test_ids, scope_info, nivel_granularidade, user, restrict_class_ids
                     )
             else:
+                etapa_resultados_perf("tabela_detalhada")
                 tabela_detalhada = _gerar_tabela_detalhada_por_disciplina(
                     avaliacao, scope_info, nivel_granularidade, user, restrict_class_ids
                 )
 
                 if not ranking_central:
+                    etapa_resultados_perf("ranking")
                     ranking_alunos = _calcular_ranking_global_alunos(
                         avaliacao, scope_info, nivel_granularidade, user, restrict_class_ids
                     )
             if ranking_central:
+                etapa_resultados_perf("ranking")
                 ranking_test_ids = (
                     list(grupo_ctx.test_ids) if grupo_ctx else (avaliacao_ids or [avaliacao])[:1]
                 )
@@ -1345,6 +1360,7 @@ def listar_avaliacoes():
                     logging.error("Erro ao calcular ranking pelo ResultadoEscopo", exc_info=True)
                     ranking_alunos = []
             if isinstance(scope_info, dict) and scope_info.get("adap_pareamento"):
+                etapa_resultados_perf("tabela_adap")
                 tabela_adap_payload = _montar_tabela_adap_para_resposta(
                     avaliacao_ids[0] if avaliacao_ids else avaliacao,
                     scope_info,
@@ -1357,6 +1373,7 @@ def listar_avaliacoes():
                     tabela_detalhada = tabela_adap_payload.get("tabela_detalhada", tabela_detalhada)
                     tabela_adap_payload = tabela_adap_payload.get("tabela_adap", [])
         
+        etapa_resultados_perf("montagem_resposta")
         periodo_raw_clean = (str(periodo_raw).strip() if periodo_raw and str(periodo_raw).strip() else None)
 
         response_payload = {
@@ -1392,6 +1409,7 @@ def listar_avaliacoes():
             response_payload["grupo"] = grupo_ctx.payload
 
         if ai_analises:
+            etapa_resultados_perf("analise_ia")
             try:
                 from app.services.ai_redis_cache import (
                     get_redis_client as _get_ai_redis_client,
@@ -1525,6 +1543,7 @@ def listar_avaliacoes():
                 response_payload["analise_ia"] = {"error": "Falha ao gerar análise de IA", "details": str(_exc)}
                 response_payload["analise_ia_status"] = "error"
 
+        etapa_resultados_perf("serializacao_resposta")
         return jsonify(response_payload), 200
 
     except Exception as e:
@@ -2679,12 +2698,20 @@ def _determinar_escopo_busca(estado, municipio, escola, serie, turma, avaliacao,
                 classes_avaliacao = Class.query.filter(Class.id.in_(class_ids)).all()
                 
                 # Extrair as escolas únicas onde a avaliação foi aplicada
+                school_ids_turmas = list(dict.fromkeys(
+                    classe.school_id for classe in classes_avaliacao if classe.school_id is not None
+                ))
+                escolas_por_id = {
+                    s.id: s
+                    for s in School.query.filter(School.id.in_(school_ids_turmas)).all()
+                } if school_ids_turmas else {}
                 escolas_avaliacao = []
                 for classe in classes_avaliacao:
-                    if classe.school and classe.school not in escolas_avaliacao:
+                    escola_turma = escolas_por_id.get(classe.school_id) if classe.school_id is not None else None
+                    if escola_turma and escola_turma not in escolas_avaliacao:
                         # Verificar se a escola pertence ao município do escopo
-                        if not municipio_id or classe.school.city_id == municipio_id:
-                            escolas_avaliacao.append(classe.school)
+                        if not municipio_id or escola_turma.city_id == municipio_id:
+                            escolas_avaliacao.append(escola_turma)
                 
                 escolas = escolas_avaliacao
                 
@@ -9537,7 +9564,7 @@ def _calcular_estatisticas_consolidadas_por_escopo(class_tests: list, scope_info
             "municipio": city_data.name if city_data else "Todos os municípios",
             "escola": escola_info,
             "serie": serie_info,
-            "total_escolas": len(set(ct.class_.school.id for ct in class_tests if ct.class_ and ct.class_.school)),
+            "total_escolas": len(set(ct.class_.school_id for ct in class_tests if ct.class_ and ct.class_.school_id)),
             "total_series": len(set(ct.class_.grade.id for ct in class_tests if ct.class_ and ct.class_.grade)),
             "total_turmas": len(set(ct.class_id for ct in class_tests)),
             "total_avaliacoes": 1 if scope_info.get("grupo") else len(test_ids),
@@ -10449,6 +10476,23 @@ def _gerar_resultados_detalhados_por_granularidade(class_tests_paginados, nivel_
         
         # Agrupar class_tests por nível de granularidade
         grupos = {}
+
+        # Mapa local school_id -> School (turmas efetivamente processadas; não usa
+        # scope_info["escolas"], que pode diferir no perfil professor).
+        school_ids_turmas = list(dict.fromkeys(
+            ct.class_.school_id
+            for ct in class_tests_paginados
+            if ct.class_ and ct.class_.school_id is not None
+        ))
+        escolas_por_id = {
+            s.id: s
+            for s in School.query.filter(School.id.in_(school_ids_turmas)).all()
+        } if school_ids_turmas else {}
+
+        def _escola_do_vinculo(class_test):
+            if not class_test.class_ or class_test.class_.school_id is None:
+                return None
+            return escolas_por_id.get(class_test.class_.school_id)
         
         for class_test in class_tests_paginados:
             evaluation = class_test.test
@@ -10456,12 +10500,13 @@ def _gerar_resultados_detalhados_por_granularidade(class_tests_paginados, nivel_
             # Determinar chave de agrupamento baseada na granularidade
             if nivel_granularidade == "municipio":
                 # Agrupar por escola
-                if class_test.class_ and class_test.class_.school:
-                    chave = f"escola_{class_test.class_.school.id}"
+                escola_turma = _escola_do_vinculo(class_test)
+                if escola_turma:
+                    chave = f"escola_{escola_turma.id}"
                     if chave not in grupos:
                         grupos[chave] = {
-                            'escola': class_test.class_.school,
-                            'municipio': class_test.class_.school.city if class_test.class_.school.city else None,
+                            'escola': escola_turma,
+                            'municipio': escola_turma.city if escola_turma.city else None,
                             'class_tests': [],
                             'evaluation': evaluation
                         }
@@ -10472,11 +10517,12 @@ def _gerar_resultados_detalhados_por_granularidade(class_tests_paginados, nivel_
                 if class_test.class_:
                     chave = f"turma_{class_test.class_.id}"
                     if chave not in grupos:
+                        escola_turma = _escola_do_vinculo(class_test)
                         grupos[chave] = {
                             'turma': class_test.class_,
                             'serie': class_test.class_.grade if class_test.class_.grade else None,
-                            'escola': class_test.class_.school if class_test.class_.school else None,
-                            'municipio': class_test.class_.school.city if class_test.class_.school and class_test.class_.school.city else None,
+                            'escola': escola_turma,
+                            'municipio': escola_turma.city if escola_turma and escola_turma.city else None,
                             'class_tests': [class_test],
                             'evaluation': evaluation
                         }
@@ -10488,11 +10534,12 @@ def _gerar_resultados_detalhados_por_granularidade(class_tests_paginados, nivel_
                 if class_test.class_:
                     chave = f"turma_{class_test.class_.id}"
                     if chave not in grupos:
+                        escola_turma = _escola_do_vinculo(class_test)
                         grupos[chave] = {
                             'turma': class_test.class_,
                             'serie': class_test.class_.grade if class_test.class_.grade else None,
-                            'escola': class_test.class_.school if class_test.class_.school else None,
-                            'municipio': class_test.class_.school.city if class_test.class_.school and class_test.class_.school.city else None,
+                            'escola': escola_turma,
+                            'municipio': escola_turma.city if escola_turma and escola_turma.city else None,
                             'class_tests': [class_test],
                             'evaluation': evaluation
                         }
@@ -10504,11 +10551,12 @@ def _gerar_resultados_detalhados_por_granularidade(class_tests_paginados, nivel_
                 if class_test.class_:
                     chave = f"turma_{class_test.class_.id}"
                     if chave not in grupos:
+                        escola_turma = _escola_do_vinculo(class_test)
                         grupos[chave] = {
                             'turma': class_test.class_,
                             'serie': class_test.class_.grade if class_test.class_.grade else None,
-                            'escola': class_test.class_.school if class_test.class_.school else None,
-                            'municipio': class_test.class_.school.city if class_test.class_.school and class_test.class_.school.city else None,
+                            'escola': escola_turma,
+                            'municipio': escola_turma.city if escola_turma and escola_turma.city else None,
                             'class_tests': [class_test],
                             'evaluation': evaluation
                         }

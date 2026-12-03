@@ -3,29 +3,16 @@
 Tasks Celery para processamento assíncrono de relatórios
 
 ==============================================================
-RELATÓRIOS QUE USAM ESTE ARQUIVO:
-  - Análise das Avaliações  (frontend: AnaliseAvaliacoes / analise-avaliacoes)
-  - Relatório Escolar       (frontend: RelatorioEscolar)
+RELATÓRIOS NO FRONT × TASKS:
+  - Análise das Avaliações → rebuild de /reports/dados-json
+  - Relatório Escolar e outros podem reutilizar.
+  - Resultados → NÃO usa estas tasks (/evaluation-results é síncrono).
 
-RESPONSABILIDADE:
-  Executa os cálculos pesados em background (fora da requisição HTTP).
-  Disparado pelas rotas em app/report_analysis/routes.py via Celery.
+TASKS:
+  rebuild_report_for_scope(test_id, scope_type, scope_id, city_id, alunos)
+  trigger_rebuild_if_needed(test_id, scope_type, scope_id, city_id, alunos)
 
-TASKS DISPONÍVEIS:
-  rebuild_report_for_scope(test_id, scope_type, scope_id, city_id)
-    → recalcula e salva o aggregate no banco para um escopo específico
-  trigger_rebuild_if_needed(test_id, scope_type, scope_id, city_id)
-    → verifica debounce e, se necessário, dispara rebuild_report_for_scope
-
-ARQUIVOS RELACIONADOS AO SISTEMA DE RELATÓRIOS:
-  app/report_analysis/routes.py       → rotas Flask que disparam estas tasks
-  app/report_analysis/tasks.py        ← este arquivo
-  app/report_analysis/services.py     → ReportAggregateService (leitura/escrita do cache no banco)
-  app/report_analysis/calculations.py → re-exporta funções de cálculo de report_routes.py
-  app/report_analysis/debounce.py     → debounce Redis (evita tasks duplicadas)
-  app/report_analysis/celery_app.py   → configuração do Celery
-  app/routes/report_routes.py         → funções de cálculo + _determinar_escopo_por_role
-  app/routes/evaluation_results_routes.py → dados tabulares (/avaliacoes e /opcoes-filtros)
+``scope_id`` pode ser chave composta (compose_scope_id) com ``|a=regular``.
 ==============================================================
 """
 
@@ -112,34 +99,50 @@ def rebuild_report_for_scope(
     test_id: str,
     scope_type: str,
     scope_id: Optional[str] = None,
-    city_id: Optional[str] = None
+    city_id: Optional[str] = None,
+    alunos: str = "todos",
 ) -> Dict[str, Any]:
     """
-    Task Celery para rebuild de um escopo específico.
-    
-    Executa todos os cálculos pesados e gera análise de IA em background.
+    Task Celery para rebuild de um escopo específico (Análise das Avaliações).
     
     Args:
-        test_id: ID da avaliação
-        scope_type: Tipo de escopo ('overall', 'city', 'school', 'teacher')
-        scope_id: ID do escopo (None para 'overall')
-        city_id: ID do município. Usado para definir o schema multi-tenant.
-                 Obrigatório para 'overall' (que não tem scope_id),
-                 e para 'city'/'school' quando já conhecido.
-    
-    Returns:
-        Dict com resultado do processamento
+        test_id / scope_type / scope_id: escopo (scope_id pode ser composto ``uuid|a=regular``)
+        city_id: schema multi-tenant
+        alunos: todos|regular|regular_adap|adap
     """
     try:
-        print(f"[REBUILD] 🚀 INÍCIO - test_id={test_id}, scope_type={scope_type}, scope_id={scope_id}")
-        logger.info(f"Iniciando rebuild de relatório: test_id={test_id}, scope_type={scope_type}, scope_id={scope_id}")
+        print(f"[REBUILD] 🚀 INÍCIO - test_id={test_id}, scope_type={scope_type}, scope_id={scope_id}, alunos={alunos}")
+        logger.info(
+            f"Iniciando rebuild de relatório: test_id={test_id}, scope_type={scope_type}, "
+            f"scope_id={scope_id}, alunos={alunos}"
+        )
+
+        base_scope_id, alunos_from_key = ReportAggregateService.parse_composed_scope_id(scope_id)
+        # Preferência: arg explícito; senão o sufixo da chave composta.
+        alunos_arg = (alunos or "").strip().lower()
+        if alunos_arg and alunos_arg != "todos":
+            alunos_filtro = alunos_arg
+        elif alunos_from_key and alunos_from_key != "todos":
+            alunos_filtro = alunos_from_key
+        else:
+            alunos_filtro = alunos_arg or alunos_from_key or "todos"
+
+        # geo_scope_id = id geográfico/teacher sem sufixo |a=...
+        # Se a chave original não tinha "|", base_scope_id já é o id puro.
+        if scope_id and "|" not in str(scope_id):
+            geo_scope_id = scope_id
+        else:
+            geo_scope_id = base_scope_id
+        cache_scope_id = ReportAggregateService.compose_scope_id(
+            geo_scope_id, alunos=alunos_filtro
+        )
         
         # city_id cobre overall/city/school/teacher e evita lookup em schema "tenant"
         # antes do bind (ex.: school_teacher inexistente sem search_path do município).
         if city_id and scope_type in ('overall', 'city', 'school', 'teacher'):
             schema = city_id_to_schema_name(city_id)
         else:
-            schema = _get_schema_for_scope(scope_type, scope_id)
+            schema = _get_schema_for_scope(scope_type, geo_scope_id)
         _set_tenant_schema(schema)
         
         test = Test.query.get(test_id)
@@ -147,7 +150,10 @@ def rebuild_report_for_scope(
             print(f"[REBUILD] ❌ Avaliação {test_id} não encontrada")
             raise ValueError(f"Avaliação {test_id} não encontrada")
         
-        scope_type, scope_id = ReportAggregateService._normalize_scope(scope_type, scope_id)
+        scope_type, cache_scope_id = ReportAggregateService._normalize_scope(
+            scope_type, cache_scope_id
+        )
+        scope_id = cache_scope_id
 
         aggregate_cached = ReportAggregateService.get(test_id, scope_type, scope_id)
         use_cached_payload = bool(
@@ -165,16 +171,16 @@ def rebuild_report_for_scope(
                 .get('avaliados', 0)
             )
         else:
-            print(f"[REBUILD] 🔍 Buscando turmas para scope_type={scope_type}, scope_id={scope_id}")
+            print(f"[REBUILD] 🔍 Buscando turmas para scope_type={scope_type}, geo_scope_id={geo_scope_id}")
             if scope_type == 'teacher':
-                teacher_classes = TeacherClass.query.filter_by(teacher_id=scope_id).all()
+                teacher_classes = TeacherClass.query.filter_by(teacher_id=geo_scope_id).all()
                 teacher_class_ids = [tc.class_id for tc in teacher_classes]
                 class_tests = ClassTest.query.filter(
                     ClassTest.test_id == test_id,
                     ClassTest.class_id.in_(teacher_class_ids)
                 ).all()
             else:
-                class_tests = _buscar_turmas_por_escopo(test_id, scope_type, scope_id)
+                class_tests = _buscar_turmas_por_escopo(test_id, scope_type, geo_scope_id)
             
             print(f"[REBUILD] 📊 Turmas encontradas: {len(class_tests) if class_tests else 0}")
             if not class_tests:
@@ -187,24 +193,26 @@ def rebuild_report_for_scope(
                     'scope_id': scope_id
                 }
             
-            print(f"[REBUILD] 📊 ETAPA 1: Calculando payload para {scope_type}:{scope_id}")
-            logger.info(f"Calculando payload para {scope_type}:{scope_id}")
+            print(f"[REBUILD] 📊 ETAPA 1: Calculando payload para {scope_type}:{scope_id} alunos={alunos_filtro}")
+            logger.info(f"Calculando payload para {scope_type}:{scope_id} alunos={alunos_filtro}")
             
             if scope_type == 'teacher':
                 from app.routes.report_routes import _montar_resposta_relatorio_por_turmas
                 payload = _montar_resposta_relatorio_por_turmas(
                     test_id,
                     class_tests,
-                    include_ai=False
+                    include_ai=False,
+                    alunos=alunos_filtro,
                 )
             else:
-                school_id = scope_id if scope_type == 'school' else None
-                city_id = scope_id if scope_type == 'city' else None
+                school_id_geo = geo_scope_id if scope_type == 'school' else None
+                city_id_geo = geo_scope_id if scope_type == 'city' else None
                 payload = _montar_resposta_relatorio(
                     test_id,
-                    school_id=school_id,
-                    city_id=city_id,
-                    include_ai=False
+                    school_id=school_id_geo,
+                    city_id=city_id_geo,
+                    include_ai=False,
+                    alunos=alunos_filtro,
                 )
             
             print(f"[REBUILD] ✅ Payload calculado com sucesso")
@@ -360,37 +368,47 @@ def trigger_rebuild_if_needed(
     test_id: str,
     scope_type: str,
     scope_id: Optional[str] = None,
-    city_id: Optional[str] = None
+    city_id: Optional[str] = None,
+    alunos: str = "todos",
 ) -> Dict[str, Any]:
     """
     Task helper que verifica se precisa rebuild e agenda se necessário.
     Usa debounce para evitar múltiplas execuções.
-    
-    Args:
-        test_id: ID da avaliação
-        scope_type: Tipo de escopo
-        scope_id: ID do escopo
-        city_id: ID do município (opcional). Se informado para scope city/school,
-                 define o schema sem consultar School (evita relation "school" does not exist).
-    
-    Returns:
-        Dict com resultado
     """
-    print(f"[TRIGGER_REBUILD] 🚀 INÍCIO - test_id={test_id}, scope_type={scope_type}, scope_id={scope_id}, city_id={city_id}")
+    print(
+        f"[TRIGGER_REBUILD] 🚀 INÍCIO - test_id={test_id}, scope_type={scope_type}, "
+        f"scope_id={scope_id}, city_id={city_id}, alunos={alunos}"
+    )
     
     from app.report_analysis.debounce import ReportDebounceService
+
+    base_scope_id, alunos_from_key = ReportAggregateService.parse_composed_scope_id(scope_id)
+    alunos_arg = (alunos or "").strip().lower()
+    if alunos_arg and alunos_arg != "todos":
+        alunos_filtro = alunos_arg
+    elif alunos_from_key and alunos_from_key != "todos":
+        alunos_filtro = alunos_from_key
+    else:
+        alunos_filtro = alunos_arg or alunos_from_key or "todos"
+    if scope_id and "|" not in str(scope_id):
+        geo_scope_id = scope_id
+    else:
+        geo_scope_id = base_scope_id
+    cache_scope_id = ReportAggregateService.compose_scope_id(
+        geo_scope_id, alunos=alunos_filtro
+    )
     
     if city_id and scope_type in ('overall', 'city', 'school', 'teacher'):
         schema = city_id_to_schema_name(city_id)
     else:
-        schema = _get_schema_for_scope(scope_type, scope_id)
+        schema = _get_schema_for_scope(scope_type, geo_scope_id)
     _set_tenant_schema(schema)
     
     should_trigger = ReportDebounceService.should_trigger_rebuild(
-        test_id, scope_type=scope_type, scope_id=scope_id, kind="test"
+        test_id, scope_type=scope_type, scope_id=cache_scope_id, kind="test"
     )
     if not should_trigger:
-        print(f"[TRIGGER_REBUILD] ⏸️ Rebuild em debounce para {scope_type}:{scope_id}. Ignorando.")
+        print(f"[TRIGGER_REBUILD] ⏸️ Rebuild em debounce para {scope_type}:{cache_scope_id}. Ignorando.")
         logger.info(f"Rebuild em debounce para test_id={test_id}. Ignorando.")
         return {
             'success': False,
@@ -398,7 +416,7 @@ def trigger_rebuild_if_needed(
             'test_id': test_id
         }
     
-    aggregate = ReportAggregateService.get(test_id, scope_type, scope_id)
+    aggregate = ReportAggregateService.get(test_id, scope_type, cache_scope_id)
     needs_rebuild = (
         not aggregate or 
         aggregate.is_dirty or 
@@ -407,20 +425,22 @@ def trigger_rebuild_if_needed(
     print(f"[TRIGGER_REBUILD] 📊 Precisa rebuild: {needs_rebuild}")
     
     if not needs_rebuild:
-        print(f"[TRIGGER_REBUILD] ✅ Relatório já está atualizado para {scope_type}:{scope_id}")
-        logger.info(f"Relatório já está atualizado para {scope_type}:{scope_id}")
+        print(f"[TRIGGER_REBUILD] ✅ Relatório já está atualizado para {scope_type}:{cache_scope_id}")
+        logger.info(f"Relatório já está atualizado para {scope_type}:{cache_scope_id}")
         return {
             'success': True,
             'message': 'Relatório já está atualizado',
             'test_id': test_id,
             'scope_type': scope_type,
-            'scope_id': scope_id
+            'scope_id': cache_scope_id
         }
     
     try:
-        task = rebuild_report_for_scope.delay(test_id, scope_type, scope_id, city_id)
+        task = rebuild_report_for_scope.delay(
+            test_id, scope_type, cache_scope_id, city_id, alunos_filtro
+        )
         print(f"[TRIGGER_REBUILD] ✅ Rebuild agendado! Task ID: {task.id}")
-        logger.info(f"Rebuild agendado para {scope_type}:{scope_id} (task_id={task.id})")
+        logger.info(f"Rebuild agendado para {scope_type}:{cache_scope_id} (task_id={task.id})")
     except Exception as e:
         print(f"[TRIGGER_REBUILD] ❌ Erro ao agendar rebuild: {type(e).__name__}: {str(e)}")
         logger.error(f"Erro ao agendar rebuild: {type(e).__name__}: {str(e)}")
@@ -431,7 +451,7 @@ def trigger_rebuild_if_needed(
         'message': 'Rebuild agendado',
         'test_id': test_id,
         'scope_type': scope_type,
-        'scope_id': scope_id,
+        'scope_id': cache_scope_id,
         'task_id': task.id
     }
 

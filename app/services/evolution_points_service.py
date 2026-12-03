@@ -286,9 +286,8 @@ def build_comparison_points(
 ) -> List[ComparisonPointData]:
     """Monta um ponto por grupo. Grupo com 2+ IDs usa a mescla de Resultados.
 
-    ``only_complete=True`` (padrão, Resultados e a outra comparação): só entra
-    quem fez todas as provas do par. O relatório ``/test/compare-groups`` passa
-    ``False`` e decide o Geral por turma em ``EvolutionGroupsService``.
+    ``only_complete=True`` (padrão, Resultados e compare-groups): só entra
+    quem fez todas as provas do par — alinhado ao ResultadoEscopo / Regra B.
     """
     from app.models.test import Test
     from sqlalchemy.orm import joinedload

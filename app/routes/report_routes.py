@@ -4,9 +4,13 @@ Rotas especializadas para relatórios de avaliações
 Endpoint para geração de relatórios completos com estatísticas detalhadas
 
 ==============================================================
-RELATÓRIOS QUE USAM ESTE ARQUIVO:
-  - Análise das Avaliações  (frontend: AnaliseAvaliacoes / analise-avaliacoes)
-  - Relatório Escolar       (frontend: RelatorioEscolar)
+RELATÓRIOS NO FRONT × ROTAS:
+  - Análise das Avaliações (front: AnaliseAvaliacoes / analise-avaliacoes)
+      → GET /reports/dados-json/<id>  (blueprint report_analysis; cálculos aqui)
+      → GET /reports/status/<id>
+  - Resultados (front: Resultados / evaluation-results)
+      → GET /evaluation-results/avaliacoes
+  - Relatório Escolar e outros podem reutilizar as mesmas rotas.
 
 RESPONSABILIDADE:
   - Funções de cálculo estatístico usadas pelas tasks Celery
@@ -15,16 +19,18 @@ RESPONSABILIDADE:
     (importada diretamente em app/report_analysis/routes.py)
   - _determinar_escopo_relatorio() → helper para admin escolher scope por params
   - Funções auxiliares: _montar_resposta_relatorio, _calcular_*, _buscar_turmas_*, etc.
+  - Filtro ``alunos`` (regular/adap/todos) via alunos_resultado_filtro (não reimplementar).
 
 ARQUIVOS RELACIONADOS AO SISTEMA DE RELATÓRIOS:
-  app/report_analysis/routes.py       → rotas Flask (importa _determinar_escopo_por_role daqui)
+  app/report_analysis/routes.py       → rotas Flask Análise das Avaliações
   app/report_analysis/tasks.py        → tasks Celery
   app/report_analysis/services.py     → ReportAggregateService (cache no banco)
   app/report_analysis/calculations.py → re-exporta as funções de cálculo deste arquivo
   app/report_analysis/debounce.py     → debounce Redis
   app/report_analysis/celery_app.py   → configuração do Celery
   app/routes/report_routes.py         ← este arquivo (funções de cálculo + escopo)
-  app/routes/evaluation_results_routes.py → dados tabulares (/avaliacoes e /opcoes-filtros)
+  app/routes/evaluation_results_routes.py → Resultados (/avaliacoes e /opcoes-filtros)
+  docs/ARQUITETURA_RESULTADOS_RELATORIOS.md
 ==============================================================
 """
 
@@ -54,7 +60,7 @@ from app.utils.decimal_helpers import round_to_two_decimals
 from app.utils.class_label_helpers import normalize_shift
 from app import db
 import logging
-from typing import Dict, Any, List, Optional, Union
+from typing import Dict, Any, List, Optional, Tuple, Union
 import math
 import re
 import unicodedata
@@ -699,12 +705,19 @@ def _montar_resposta_relatorio(
     evaluation_id: str,
     school_id: str = None,
     city_id: str = None,
-    include_ai: bool = True
+    include_ai: bool = True,
+    alunos: str = "todos",
 ) -> dict:
     """
     Monta a resposta completa do relatório a partir do ID da avaliação e filtros opcionais.
     Reutilizada pelos endpoints que retornam JSON e PDF.
+
+    ``alunos``: mesmo contrato de Resultados (``todos``|``regular``|``regular_adap``|``adap``).
     """
+    from app.services.alunos_resultado_filtro import ALUNOS_FILTROS, parse_alunos_filtro
+
+    alunos = parse_alunos_filtro(alunos)
+
     test = Test.query.get(evaluation_id)
     if not test:
         raise ValueError("Avaliação não encontrada")
@@ -740,7 +753,9 @@ def _montar_resposta_relatorio(
                 seen_series.add(serie_name)
                 series_ordered.append(serie_name)
 
-    total_alunos = _calcular_totais_alunos_por_escopo(evaluation_id, class_tests, scope_type)
+    total_alunos = _calcular_totais_alunos_por_escopo(
+        evaluation_id, class_tests, scope_type, alunos=alunos
+    )
 
     # Fallback: utilizar nomes das turmas da agregação quando não encontrar séries
     if scope_type == 'school' and not series_ordered:
@@ -760,10 +775,18 @@ def _montar_resposta_relatorio(
         general_label = "Municipal Geral"
     else:
         general_label = "Geral"
-    niveis_aprendizagem = _calcular_niveis_aprendizagem_por_escopo(evaluation_id, class_tests, scope_type)
-    proficiencia = _calcular_proficiencia_por_escopo(evaluation_id, class_tests, scope_type)
-    nota_geral = _calcular_nota_geral_por_escopo(evaluation_id, class_tests, scope_type)
-    acertos_habilidade = _calcular_acertos_habilidade_por_escopo(evaluation_id, class_tests, scope_type)
+    niveis_aprendizagem = _calcular_niveis_aprendizagem_por_escopo(
+        evaluation_id, class_tests, scope_type, alunos=alunos
+    )
+    proficiencia = _calcular_proficiencia_por_escopo(
+        evaluation_id, class_tests, scope_type, alunos=alunos
+    )
+    nota_geral = _calcular_nota_geral_por_escopo(
+        evaluation_id, class_tests, scope_type, alunos=alunos
+    )
+    acertos_habilidade = _calcular_acertos_habilidade_por_escopo(
+        evaluation_id, class_tests, scope_type, alunos=alunos
+    )
 
     avaliacao_data = {
         "id": str(test.id),
@@ -789,7 +812,12 @@ def _montar_resposta_relatorio(
         "data_geracao": data_geracao,
         "series": series_ordered,
         "series_label": series_label,
-        "general_label": general_label
+        "general_label": general_label,
+        # Invalida cache legado (média de notas / StudentAnswer) no GET /reports/dados-json.
+        "calc_rule": "regra_b_v1",
+        # Mesmo contrato de Resultados: regular | regular_adap | adap | todos
+        "alunos": alunos,
+        "filtros_alunos_opcoes": list(ALUNOS_FILTROS),
     }
 
     try:
@@ -842,6 +870,7 @@ def _montar_resposta_relatorio(
             "proficiencia": proficiencia,
             "total_alunos": total_alunos,
             "default_logo": default_logo,  # Logo padrão para templates
+            "filtros_aplicados": {"alunos": alunos},
         },
         class_tests,
     )
@@ -850,7 +879,8 @@ def _montar_resposta_relatorio(
 def _montar_resposta_relatorio_por_turmas(
     evaluation_id: str,
     class_tests: List[ClassTest],
-    include_ai: bool = True
+    include_ai: bool = True,
+    alunos: str = "todos",
 ) -> dict:
     """
     Monta resposta do relatório para um conjunto específico de turmas.
@@ -860,10 +890,15 @@ def _montar_resposta_relatorio_por_turmas(
         evaluation_id: ID da avaliação
         class_tests: Lista de ClassTest das turmas específicas
         include_ai: Se deve incluir análise de IA
+        alunos: filtro regular/adap/todos (mesmo contrato de Resultados)
     
     Returns:
         dict: Dicionário com todos os dados do relatório
     """
+    from app.services.alunos_resultado_filtro import ALUNOS_FILTROS, parse_alunos_filtro
+
+    alunos = parse_alunos_filtro(alunos)
+
     test = Test.query.get(evaluation_id)
     if not test:
         raise ValueError("Avaliação não encontrada")
@@ -893,11 +928,15 @@ def _montar_resposta_relatorio_por_turmas(
                 series_ordered.append(serie_name)
     
     # Calcular dados usando as turmas específicas
-    total_alunos = _calcular_totais_alunos(evaluation_id, class_tests)
-    niveis_aprendizagem = _calcular_niveis_aprendizagem(evaluation_id, class_tests)
-    proficiencia = _calcular_proficiencia(evaluation_id, class_tests)
-    nota_geral = _calcular_nota_geral(evaluation_id, class_tests)
-    acertos_habilidade = _calcular_acertos_habilidade(evaluation_id, class_tests)
+    total_alunos = _calcular_totais_alunos(evaluation_id, class_tests, alunos=alunos)
+    niveis_aprendizagem = _calcular_niveis_aprendizagem(
+        evaluation_id, class_tests, alunos=alunos
+    )
+    proficiencia = _calcular_proficiencia(evaluation_id, class_tests, alunos=alunos)
+    nota_geral = _calcular_nota_geral(evaluation_id, class_tests, alunos=alunos)
+    acertos_habilidade = _calcular_acertos_habilidade(
+        evaluation_id, class_tests, alunos=alunos
+    )
     
     series_label = ", ".join(series_ordered) if series_ordered else None
     general_label = f"{series_label} - Geral" if series_label else "Geral"
@@ -927,7 +966,10 @@ def _montar_resposta_relatorio_por_turmas(
         "data_geracao": data_geracao,
         "series": series_ordered,
         "series_label": series_label,
-        "general_label": general_label
+        "general_label": general_label,
+        "calc_rule": "regra_b_v1",
+        "alunos": alunos,
+        "filtros_alunos_opcoes": list(ALUNOS_FILTROS),
     }
     
     # Tentar obter informações da escola e município da primeira turma
@@ -977,6 +1019,7 @@ def _montar_resposta_relatorio_por_turmas(
             "proficiencia": proficiencia,
             "total_alunos": total_alunos,
             "default_logo": default_logo,  # Logo padrão para templates
+            "filtros_aplicados": {"alunos": alunos},
         },
         class_tests,
     )
@@ -3546,7 +3589,38 @@ def _obter_metadados_relatorio(test: Test, class_tests: List[ClassTest], scope_t
     }
 
 
-def _calcular_totais_alunos_por_escopo(evaluation_id: str, class_tests: List[ClassTest], scope_type: str) -> Dict[str, Any]:
+def _filtrar_evaluation_results_por_alunos(
+    evaluation_results: List[EvaluationResult],
+    alunos: str = "todos",
+    extra_students: Optional[List[Student]] = None,
+) -> Tuple[List[Student], List[EvaluationResult]]:
+    """Aplica ``aplicar_universo_alunos`` (serviço central) ao recorte do relatório."""
+    from app.services.alunos_resultado_filtro import aplicar_universo_alunos
+
+    by_id: Dict[str, Student] = {}
+    for st in list(extra_students or []):
+        if st is None or getattr(st, "id", None) is None:
+            continue
+        by_id[str(st.id)] = st
+    for row in evaluation_results or []:
+        st = getattr(row, "student", None)
+        if st is None or getattr(st, "id", None) is None:
+            continue
+        by_id[str(st.id)] = st
+    students_f, results_f = aplicar_universo_alunos(
+        list(by_id.values()),
+        alunos or "todos",
+        evaluation_results or [],
+    )
+    return list(students_f), list(results_f)
+
+
+def _calcular_totais_alunos_por_escopo(
+    evaluation_id: str,
+    class_tests: List[ClassTest],
+    scope_type: str,
+    alunos: str = "todos",
+) -> Dict[str, Any]:
     """
     Calcula totais de alunos por escopo (turma, escola ou município)
     
@@ -3554,14 +3628,15 @@ def _calcular_totais_alunos_por_escopo(evaluation_id: str, class_tests: List[Cla
         evaluation_id: ID da avaliação
         class_tests: Lista de turmas onde a avaliação foi aplicada
         scope_type: Tipo de escopo ('school', 'city', 'all')
+        alunos: filtro regular/adap/todos
     
     Returns:
         Dict com totais agrupados conforme o escopo
     """
     if scope_type == 'city' or scope_type == 'all':
-        return _calcular_totais_alunos_por_municipio(evaluation_id, class_tests)
+        return _calcular_totais_alunos_por_municipio(evaluation_id, class_tests, alunos=alunos)
     else:
-        return _calcular_totais_alunos(evaluation_id, class_tests)
+        return _calcular_totais_alunos(evaluation_id, class_tests, alunos=alunos)
 
 
 def _unique_class_ids(class_tests: List[ClassTest]) -> List[Any]:
@@ -3605,6 +3680,7 @@ def _participacao_grupo_turmas(
     class_ids_grupo: List[Any],
     base_por_turma: Dict[str, set],
     results_by_class: Dict[Any, List[EvaluationResult]],
+    allowed_student_ids: Optional[set] = None,
 ):
     """(universo, avaliados) de um grupo de turmas, como ``_calcular_estatisticas_grupo`` em Resultados."""
     base = set()
@@ -3614,22 +3690,40 @@ def _participacao_grupo_turmas(
     avaliados = {
         str(r.student_id) for class_id in class_ids_grupo for r in results_by_class.get(class_id, [])
     }
-    return universo | avaliados, avaliados
+    universo = universo | avaliados
+    if allowed_student_ids is not None:
+        universo &= allowed_student_ids
+        avaliados &= allowed_student_ids
+    return universo, avaliados
 
 
-def _contexto_participacao(evaluation_id: str, class_tests: List[ClassTest]):
+def _contexto_participacao(
+    evaluation_id: str,
+    class_tests: List[ClassTest],
+    alunos: str = "todos",
+):
     class_ids = _unique_class_ids(class_tests)
-    base_por_turma: Dict[str, set] = defaultdict(set)
+    roster_students: List[Student] = []
     if class_ids:
-        for student_id, class_id in (
-            db.session.query(Student.id, Student.class_id).filter(Student.class_id.in_(class_ids)).all()
-        ):
-            base_por_turma[str(class_id)].add(str(student_id))
+        roster_students = Student.query.filter(Student.class_id.in_(class_ids)).all()
     evaluation_results = EvaluationResult.query.options(
         joinedload(EvaluationResult.student)
     ).filter_by(test_id=str(evaluation_id)).all()
+    students_f, evaluation_results = _filtrar_evaluation_results_por_alunos(
+        evaluation_results,
+        alunos=alunos,
+        extra_students=roster_students,
+    )
+    base_por_turma: Dict[str, set] = defaultdict(set)
+    for st in students_f:
+        if getattr(st, "class_id", None) is None:
+            continue
+        base_por_turma[str(st.class_id)].add(str(st.id))
     results_by_class, _, turmas = _agrupar_resultados_por_colocacao(evaluation_results, class_tests)
-    return class_ids, base_por_turma, results_by_class, turmas
+    allowed_ids = {str(st.id) for st in students_f if getattr(st, "id", None)} | {
+        str(r.student_id) for r in evaluation_results if getattr(r, "student_id", None)
+    }
+    return class_ids, base_por_turma, results_by_class, turmas, allowed_ids
 
 
 def _linha_participacao(matriculados: int, avaliados: int) -> Dict[str, Any]:
@@ -3642,15 +3736,22 @@ def _linha_participacao(matriculados: int, avaliados: int) -> Dict[str, Any]:
     }
 
 
-def _calcular_totais_alunos_por_municipio(evaluation_id: str, class_tests: List[ClassTest]) -> Dict[str, Any]:
+def _calcular_totais_alunos_por_municipio(
+    evaluation_id: str,
+    class_tests: List[ClassTest],
+    alunos: str = "todos",
+) -> Dict[str, Any]:
     """
     Totais de alunos por escola (relatório municipal).
 
     Matriculados = alunos atuais das turmas ∪ alunos com resultado nessas turmas
     (snapshot), sem o transferido interno; avaliados = resultados cuja turma de
     aplicação está nas turmas da escola. Total geral sem duplicar aluno.
+    Respeita filtro ``alunos`` (regular/adap/todos).
     """
-    class_ids, base_por_turma, results_by_class, turmas = _contexto_participacao(evaluation_id, class_tests)
+    class_ids, base_por_turma, results_by_class, turmas, allowed_ids = _contexto_participacao(
+        evaluation_id, class_tests, alunos=alunos
+    )
 
     class_ids_por_escola: Dict[str, List[Any]] = OrderedDict()
     for class_id in class_ids:
@@ -3665,7 +3766,11 @@ def _calcular_totais_alunos_por_municipio(evaluation_id: str, class_tests: List[
     avaliados_total: set = set()
     for school_id, class_ids_escola in class_ids_por_escola.items():
         universo, avaliados = _participacao_grupo_turmas(
-            evaluation_id, class_ids_escola, base_por_turma, results_by_class
+            evaluation_id,
+            class_ids_escola,
+            base_por_turma,
+            results_by_class,
+            allowed_student_ids=allowed_ids,
         )
         if not universo:
             continue
@@ -3682,12 +3787,18 @@ def _calcular_totais_alunos_por_municipio(evaluation_id: str, class_tests: List[
     }
 
 
-def _calcular_totais_alunos(evaluation_id: str, class_tests: List[ClassTest]) -> Dict[str, Any]:
+def _calcular_totais_alunos(
+    evaluation_id: str,
+    class_tests: List[ClassTest],
+    alunos: str = "todos",
+) -> Dict[str, Any]:
     """
     Totais de alunos por turma e geral, com a mesma regra de Resultados
     (turma de aplicação via snapshot; transferido interno conta só na turma onde fez a prova).
     """
-    class_ids, base_por_turma, results_by_class, turmas = _contexto_participacao(evaluation_id, class_tests)
+    class_ids, base_por_turma, results_by_class, turmas, allowed_ids = _contexto_participacao(
+        evaluation_id, class_tests, alunos=alunos
+    )
 
     # Agregar por nome de turma (pode haver múltiplas turmas com mesmo nome)
     class_ids_por_nome: Dict[str, List[Any]] = defaultdict(list)
@@ -3699,12 +3810,20 @@ def _calcular_totais_alunos(evaluation_id: str, class_tests: List[ClassTest]) ->
     por_turma = []
     for turma_nome in sorted(class_ids_por_nome.keys()):
         universo, avaliados = _participacao_grupo_turmas(
-            evaluation_id, class_ids_por_nome[turma_nome], base_por_turma, results_by_class
+            evaluation_id,
+            class_ids_por_nome[turma_nome],
+            base_por_turma,
+            results_by_class,
+            allowed_student_ids=allowed_ids,
         )
         por_turma.append({"turma": turma_nome, **_linha_participacao(len(universo), len(avaliados))})
 
     universo_total, avaliados_total = _participacao_grupo_turmas(
-        evaluation_id, class_ids, base_por_turma, results_by_class
+        evaluation_id,
+        class_ids,
+        base_por_turma,
+        results_by_class,
+        allowed_student_ids=allowed_ids,
     )
     return {
         "por_turma": por_turma,
@@ -3712,7 +3831,12 @@ def _calcular_totais_alunos(evaluation_id: str, class_tests: List[ClassTest]) ->
     }
 
 
-def _calcular_niveis_aprendizagem_por_escopo(evaluation_id: str, class_tests: List[ClassTest], scope_type: str) -> Dict[str, Any]:
+def _calcular_niveis_aprendizagem_por_escopo(
+    evaluation_id: str,
+    class_tests: List[ClassTest],
+    scope_type: str,
+    alunos: str = "todos",
+) -> Dict[str, Any]:
     """
     Calcula níveis de aprendizagem por escopo (turma, escola ou município)
     
@@ -3720,23 +3844,31 @@ def _calcular_niveis_aprendizagem_por_escopo(evaluation_id: str, class_tests: Li
         evaluation_id: ID da avaliação
         class_tests: Lista de turmas onde a avaliação foi aplicada
         scope_type: Tipo de escopo ('school', 'city', 'all')
+        alunos: filtro regular/adap/todos
     
     Returns:
         Dict com níveis de aprendizagem agrupados conforme o escopo
     """
     if scope_type == 'city' or scope_type == 'all':
-        return _calcular_niveis_aprendizagem_por_municipio(evaluation_id, class_tests)
+        return _calcular_niveis_aprendizagem_por_municipio(
+            evaluation_id, class_tests, alunos=alunos
+        )
     else:
-        return _calcular_niveis_aprendizagem(evaluation_id, class_tests)
+        return _calcular_niveis_aprendizagem(evaluation_id, class_tests, alunos=alunos)
 
 
-def _calcular_niveis_aprendizagem_por_municipio(evaluation_id: str, class_tests: List[ClassTest]) -> Dict[str, Any]:
+def _calcular_niveis_aprendizagem_por_municipio(
+    evaluation_id: str,
+    class_tests: List[ClassTest],
+    alunos: str = "todos",
+) -> Dict[str, Any]:
     """
     Calcula níveis de aprendizagem agrupados por escola (para relatório por município)
     
     Args:
         evaluation_id: ID da avaliação
         class_tests: Lista de turmas onde a avaliação foi aplicada
+        alunos: filtro regular/adap/todos
     
     Returns:
         Dict com níveis de aprendizagem agrupados por escola
@@ -3801,6 +3933,9 @@ def _calcular_niveis_aprendizagem_por_municipio(evaluation_id: str, class_tests:
         jl(EvaluationResult.student, Student.class_)
         # ❌ REMOVIDO: jl(EvaluationResult.student, Student.class_, Class.school) - Class.school é property
     ).filter_by(test_id=evaluation_id).all()
+    _, evaluation_results = _filtrar_evaluation_results_por_alunos(
+        evaluation_results, alunos=alunos
+    )
     
     # Agrupar por escola de aplicação (snapshot)
     _, results_by_school, _ = _agrupar_resultados_por_colocacao(evaluation_results, class_tests)
@@ -4000,7 +4135,11 @@ def _calcular_niveis_aprendizagem_por_municipio(evaluation_id: str, class_tests:
     return resultado_ordenado
 
 
-def _calcular_niveis_aprendizagem(evaluation_id: str, class_tests: List[ClassTest]) -> Dict[str, Any]:
+def _calcular_niveis_aprendizagem(
+    evaluation_id: str,
+    class_tests: List[ClassTest],
+    alunos: str = "todos",
+) -> Dict[str, Any]:
     """Calcula níveis de aprendizagem por turma e disciplina"""
     from app.models.skill import Skill
     from app.services.evaluation_calculator import EvaluationCalculator
@@ -4093,6 +4232,9 @@ def _calcular_niveis_aprendizagem(evaluation_id: str, class_tests: List[ClassTes
     evaluation_results = EvaluationResult.query.options(
         joinedload(EvaluationResult.student).joinedload(Student.class_)
     ).filter_by(test_id=evaluation_id).all()
+    _, evaluation_results = _filtrar_evaluation_results_por_alunos(
+        evaluation_results, alunos=alunos
+    )
     
     logging.info(f"Total de resultados de avaliação: {len(evaluation_results)}")
     
@@ -4362,7 +4504,12 @@ def _calcular_niveis_aprendizagem(evaluation_id: str, class_tests: List[ClassTes
     return resultado_ordenado
 
 
-def _calcular_proficiencia_por_escopo(evaluation_id: str, class_tests: List[ClassTest], scope_type: str) -> Dict[str, Any]:
+def _calcular_proficiencia_por_escopo(
+    evaluation_id: str,
+    class_tests: List[ClassTest],
+    scope_type: str,
+    alunos: str = "todos",
+) -> Dict[str, Any]:
     """
     Calcula proficiência por escopo (turma, escola ou município)
     
@@ -4370,545 +4517,67 @@ def _calcular_proficiencia_por_escopo(evaluation_id: str, class_tests: List[Clas
         evaluation_id: ID da avaliação
         class_tests: Lista de turmas onde a avaliação foi aplicada
         scope_type: Tipo de escopo ('school', 'city', 'all')
+        alunos: filtro regular/adap/todos
     
     Returns:
         Dict com proficiência agrupada conforme o escopo
     """
     if scope_type == 'city' or scope_type == 'all':
-        return _calcular_proficiencia_por_municipio(evaluation_id, class_tests)
+        return _calcular_proficiencia_por_municipio(
+            evaluation_id, class_tests, alunos=alunos
+        )
     else:
-        return _calcular_proficiencia(evaluation_id, class_tests)
+        return _calcular_proficiencia(evaluation_id, class_tests, alunos=alunos)
 
 
-def _calcular_proficiencia_por_municipio(evaluation_id: str, class_tests: List[ClassTest]) -> Dict[str, Any]:
-    """
-    Calcula proficiência agrupada por escola (para relatório por município)
-    
-    Args:
-        evaluation_id: ID da avaliação
-        class_tests: Lista de turmas onde a avaliação foi aplicada
-    
-    Returns:
-        Dict com proficiência agrupada por escola
-    """
-    from app.models.skill import Skill
-    from app.services.evaluation_calculator import EvaluationCalculator
-    
-    # Buscar questões da avaliação para identificar disciplinas
+
+def _calcular_proficiencia_por_municipio(
+    evaluation_id: str,
+    class_tests: List[ClassTest],
+    alunos: str = "todos",
+) -> Dict[str, Any]:
+    """Proficiência por escola (município) via Regra B / EvaluationResult."""
+    from app.report_analysis.online_report_means import build_online_proficiencia_nota
     test = Test.query.get(evaluation_id)
-    if not test or not test.questions:
-        return {}
-    
-    # Buscar todas as habilidades para mapear ID -> disciplina
-    skills_dict = {}
-    skill_ids = set()
-    for question in test.questions:
-        if question.skill and question.skill.strip() and question.skill != '{}':
-            clean_skill_id = question.skill.replace('{', '').replace('}', '')
-            skill_ids.add(clean_skill_id)
-    
-    if skill_ids:
-        skills = Skill.query.filter(Skill.id.in_(skill_ids)).all()
-        skills_dict = {str(skill.id): skill for skill in skills}
-    
-    # Mapear questões para disciplinas
-    question_disciplines = {}
-    disciplinas_identificadas = set()
-    
-    for question in test.questions:
-        if question.skill and question.skill.strip() and question.skill != '{}':
-            clean_skill_id = question.skill.replace('{', '').replace('}', '')
-            skill_obj = skills_dict.get(clean_skill_id)
-            
-            if skill_obj and skill_obj.subject_id:
-                subject = Subject.query.get(skill_obj.subject_id)
-                if subject:
-                    question_disciplines[question.id] = subject.name
-                    disciplinas_identificadas.add(subject.name)
-            else:
-                question_disciplines[question.id] = "Disciplina Geral"
-                disciplinas_identificadas.add("Disciplina Geral")
-        else:
-            if test.subject_rel:
-                question_disciplines[question.id] = test.subject_rel.name
-                disciplinas_identificadas.add(test.subject_rel.name)
-            else:
-                question_disciplines[question.id] = "Disciplina Geral"
-                disciplinas_identificadas.add("Disciplina Geral")
-
-    # Buscar resultados da avaliação
-    from sqlalchemy.orm import joinedload as jl
-    evaluation_results = EvaluationResult.query.options(
-        jl(EvaluationResult.student),
-        jl(EvaluationResult.student, Student.class_)
-        # ❌ REMOVIDO: jl(EvaluationResult.student, Student.class_, Class.school) - Class.school é property
-    ).filter_by(test_id=evaluation_id).all()
-
-    # Buscar respostas dos alunos
-    student_answers = StudentAnswer.query.filter_by(test_id=evaluation_id).all()
-
-    # Agrupar respostas por aluno e disciplina
-    student_discipline_results = defaultdict(lambda: defaultdict(list))
-    for answer in student_answers:
-        if answer.question_id in question_disciplines:
-            disciplina = question_disciplines[answer.question_id]
-            student_discipline_results[answer.student_id][disciplina].append(answer)
-
-    # Agrupar por escola e turma de aplicação (snapshot)
-    results_by_class, results_by_school, turmas = _agrupar_resultados_por_colocacao(evaluation_results, class_tests)
-    nomes_escolas = _mapa_nomes_escolas(results_by_school.keys())
-    turmas_por_escola = defaultdict(list)
-    for class_id in results_by_class:
-        turma = turmas.get(class_id)
-        if turma is not None and turma.school_id:
-            turmas_por_escola[str(turma.school_id)].append(class_id)
-
-    # Obter nome do curso
-    course_name = _obter_nome_curso(test)
-
-    # Calcular proficiência por escola e disciplina
-    # Obter ordem das disciplinas conforme aparecem na avaliação
-    ordem_disciplinas = _obter_ordem_disciplinas_avaliacao(test)
-    disciplinas_para_processar = ordem_disciplinas if ordem_disciplinas else list(disciplinas_identificadas)
-    
-    proficiencia_por_disciplina = {}
-    
-    for disciplina in disciplinas_para_processar:
-        proficiencia_por_disciplina[disciplina] = {
-            'por_escola': [],
-            'media_geral': 0.0
-        }
-        
-        total_proficiencia = 0.0
-        total_escolas = 0
-        
-        for school_id, school_results in results_by_school.items():
-            if not school_results:
-                continue
-            
-            escola_nome = nomes_escolas.get(school_id, "Escola Desconhecida")
-            turmas_da_escola = turmas_por_escola.get(school_id, [])
-            
-            # Calcular proficiência por turma e depois média das turmas
-            proficiencias_turmas = []
-            total_alunos = 0
-
-            for turma_id in turmas_da_escola:
-                turma_results = results_by_class[turma_id]
-                if turma_results:
-                    # Calcular proficiência média da turma para esta disciplina específica
-                    proficiencias_alunos_turma = []
-                    for result in turma_results:
-                        student_id = result.student_id
-                        # Calcular proficiência específica desta disciplina para este aluno
-                        if student_id in student_discipline_results and disciplina in student_discipline_results[student_id]:
-                            disciplina_answers = student_discipline_results[student_id][disciplina]
-                            disciplina_questions = [q for q in test.questions if question_disciplines.get(q.id) == disciplina]
-
-                            # Calcular acertos específicos para esta disciplina
-                            correct_answers_disciplina = 0
-                            for answer in disciplina_answers:
-                                question = next((q for q in disciplina_questions if q.id == answer.question_id), None)
-                                if question:
-                                    if EvaluationResultService.is_multiple_choice_question(question.question_type):
-                                        is_correct = EvaluationResultService.check_multiple_choice_answer(answer.answer, question.correct_answer, question.alternatives)
-                                        if is_correct:
-                                            correct_answers_disciplina += 1
-                                    elif question.correct_answer:
-                                        if str(answer.answer).strip().lower() == str(question.correct_answer).strip().lower():
-                                            correct_answers_disciplina += 1
-
-                            # Calcular proficiência específica para esta disciplina
-                            if len(disciplina_questions) > 0:
-                                proficiency_disciplina = EvaluationCalculator.calculate_proficiency(
-                                    correct_answers=correct_answers_disciplina,
-                                    total_questions=len(disciplina_questions),
-                                    course_name=course_name,
-                                    subject_name=disciplina
-                                )
-                                proficiencias_alunos_turma.append(proficiency_disciplina)
-                                total_alunos += 1
-
-                    if proficiencias_alunos_turma:
-                        media_turma = sum(proficiencias_alunos_turma) / len(proficiencias_alunos_turma)
-                        proficiencias_turmas.append(media_turma)
-            
-            # Calcular média das turmas da escola
-            if proficiencias_turmas:
-                media_escola = sum(proficiencias_turmas) / len(proficiencias_turmas)
-            else:
-                media_escola = 0.0
-            
-            proficiencia_por_disciplina[disciplina]['por_escola'].append({
-                'escola': escola_nome,
-                'proficiencia': round_to_two_decimals(media_escola),
-                'total_alunos': total_alunos
-            })
-            
-            total_proficiencia += media_escola
-            total_escolas += 1
-        
-        # Calcular média geral
-        if total_escolas > 0:
-            proficiencia_por_disciplina[disciplina]['media_geral'] = round_to_two_decimals(total_proficiencia / total_escolas)
-    
-    # Adicionar seção GERAL que engloba todas as disciplinas
-    dados_gerais_por_escola_lista = []
-    for disciplina, dados in proficiencia_por_disciplina.items():
-        for escola_data in dados['por_escola']:
-            escola_nome = escola_data['escola']
-            
-            # Buscar ou criar entrada para esta escola nos dados gerais
-            escola_existente = next((item for item in dados_gerais_por_escola_lista if item['escola'] == escola_nome), None)
-            if not escola_existente:
-                escola_existente = {
-                    'escola': escola_nome,
-                    'proficiencia': 0,
-                    'total_alunos': 0
-                }
-                dados_gerais_por_escola_lista.append(escola_existente)
-            
-            # Somar a proficiência desta disciplina para esta escola
-            escola_existente['proficiencia'] += escola_data.get('proficiencia', escola_data.get('media', 0))
-            escola_existente['total_alunos'] += escola_data['total_alunos']
-    
-    # Calcular média geral por escola
-    for escola_data in dados_gerais_por_escola_lista:
-        if escola_data['total_alunos'] > 0:
-            escola_data['proficiencia'] = round_to_two_decimals(escola_data['proficiencia'] / len(proficiencia_por_disciplina))
-    
-    # Adicionar seção GERAL
-    proficiencia_por_disciplina["GERAL"] = {
-        "por_escola": dados_gerais_por_escola_lista,
-        "media_geral": round_to_two_decimals(sum(item['proficiencia'] for item in dados_gerais_por_escola_lista) / len(dados_gerais_por_escola_lista)) if dados_gerais_por_escola_lista else 0
-    }
-    
-    # Ordenar disciplinas pela ordem de aparição na avaliação
-    ordem_disciplinas = _obter_ordem_disciplinas_avaliacao(test)
-    resultado_ordenado = OrderedDict()
-    
-    # Adicionar disciplinas na ordem de aparição
-    for disciplina in ordem_disciplinas:
-        if disciplina in proficiencia_por_disciplina:
-            resultado_ordenado[disciplina] = proficiencia_por_disciplina[disciplina]
-    
-    # Adicionar disciplinas que não estão na ordem (caso existam)
-    for disciplina, dados in proficiencia_por_disciplina.items():
-        if disciplina not in resultado_ordenado and disciplina != "GERAL":
-            resultado_ordenado[disciplina] = dados
-    
-    # Adicionar "GERAL" sempre por último
-    if "GERAL" in proficiencia_por_disciplina:
-        resultado_ordenado["GERAL"] = proficiencia_por_disciplina["GERAL"]
-    
-    return {
-        'por_disciplina': resultado_ordenado
-    }
+    ordem = _obter_ordem_disciplinas_avaliacao(test) if test else []
+    prof, _nota = build_online_proficiencia_nota(
+        evaluation_id,
+        class_tests,
+        scope_type="city",
+        disciplina_order=ordem,
+        alunos=alunos,
+    )
+    return prof
 
 
-def _calcular_proficiencia(evaluation_id: str, class_tests: List[ClassTest]) -> Dict[str, Any]:
-    """Calcula proficiência por turma e disciplina"""
-    from app.models.skill import Skill
-    from app.services.evaluation_calculator import EvaluationCalculator
+def _calcular_proficiencia(
+    evaluation_id: str,
+    class_tests: List[ClassTest],
+    alunos: str = "todos",
+) -> Dict[str, Any]:
+    """Proficiência por turma (escola) via Regra B / EvaluationResult."""
+    from app.report_analysis.online_report_means import build_online_proficiencia_nota
 
-    # Buscar questões da avaliação para identificar disciplinas
     test = Test.query.get(evaluation_id)
-    if not test or not test.questions:
-        return {}
-
-    # Buscar todas as habilidades para mapear ID -> disciplina
-    skills_dict = {}
-    skill_ids = set()
-    for question in test.questions:
-        if question.skill and question.skill.strip() and question.skill != '{}':
-            clean_skill_id = question.skill.replace('{', '').replace('}', '')
-            skill_ids.add(clean_skill_id)
-
-    if skill_ids:
-        skills = Skill.query.filter(Skill.id.in_(skill_ids)).all()
-        skills_dict = {str(skill.id): skill for skill in skills}
-
-    # Mapear questões para disciplinas
-    question_disciplines = {}
-    disciplinas_identificadas = set()
-    for question in test.questions:
-        # Questões com skill: mapear via skill.subject_id
-        if question.skill and question.skill.strip() and question.skill != '{}':
-            clean_skill_id = question.skill.replace('{', '').replace('}', '')
-            skill_obj = skills_dict.get(clean_skill_id)
-
-            if skill_obj and skill_obj.subject_id:
-                subject = Subject.query.get(skill_obj.subject_id)
-                if subject:
-                    question_disciplines[question.id] = subject.name
-                    disciplinas_identificadas.add(subject.name)
-                else:
-                    question_disciplines[question.id] = "Disciplina Geral"
-                    disciplinas_identificadas.add("Disciplina Geral")
-            else:
-                question_disciplines[question.id] = "Disciplina Geral"
-                disciplinas_identificadas.add("Disciplina Geral")
-
-        # Questões sem skill: mapear para disciplina principal da avaliação
-        else:
-            if test.subject_rel:
-                question_disciplines[question.id] = test.subject_rel.name
-                disciplinas_identificadas.add(test.subject_rel.name)
-            else:
-                question_disciplines[question.id] = "Disciplina Geral"
-                disciplinas_identificadas.add("Disciplina Geral")
-
-    # Buscar respostas dos alunos
-    student_answers = StudentAnswer.query.filter_by(test_id=evaluation_id).all()
-    
-    # Agrupar respostas por aluno e disciplina
-    student_discipline_results = defaultdict(lambda: defaultdict(list))
-    
-    for answer in student_answers:
-        if answer.question_id in question_disciplines:
-            disciplina = question_disciplines[answer.question_id]
-            student_discipline_results[answer.student_id][disciplina].append(answer)
-    
-    # Buscar resultados da avaliação para obter dados dos alunos
-    evaluation_results = EvaluationResult.query.options(
-        joinedload(EvaluationResult.student).joinedload(Student.class_)
-    ).filter_by(test_id=evaluation_id).all()
-    
-    # Agrupar por turma de aplicação (snapshot)
-    results_by_class, _, turmas = _agrupar_resultados_por_colocacao(evaluation_results, class_tests)
-    
-    # Calcular por turma e disciplina
-    disciplinas_proficiencia = defaultdict(lambda: {
-        "por_turma": [],
-        "total_proficiencia": 0,
-        "total_alunos": 0
-    })
-    
-    # Dados gerais que englobam todas as disciplinas
-    dados_gerais_por_turma = defaultdict(list)
-    dados_gerais_total_proficiencia = 0
-    dados_gerais_total_alunos = 0
-    
-    # Obter informações do curso para cálculo
-    course_name = _obter_nome_curso(test)
-    
-    for class_test in class_tests:
-        class_id = class_test.class_id
-        class_results = results_by_class[class_id]
-        
-        turma_obj = turmas.get(class_id)
-        turma_nome = turma_obj.name if turma_obj is not None and turma_obj.name else "Turma Desconhecida"
-        
-        # Para cada disciplina, calcular proficiência específica
-        disciplinas_turma = set()
-        for result in class_results:
-            student_id = result.student_id
-            if student_id in student_discipline_results:
-                disciplinas_turma.update(student_discipline_results[student_id].keys())
-        
-        # Se não há disciplinas encontradas nesta turma, usar todas as disciplinas identificadas
-        # (para incluir turmas sem resultados, mostrando zeros)
-        if not disciplinas_turma:
-            disciplinas_turma = disciplinas_identificadas
-            logging.info(f"Turma {turma_nome} não tem resultados - usando todas as disciplinas disponíveis")
-        
-        for disciplina in disciplinas_turma:
-            # Calcular proficiência específica para esta disciplina e turma
-            proficiencias_disciplina = []
-            
-            for result in class_results:
-                student_id = result.student_id
-                if student_id in student_discipline_results and disciplina in student_discipline_results[student_id]:
-                    # Calcular proficiência específica para esta disciplina
-                    disciplina_answers = student_discipline_results[student_id][disciplina]
-                    disciplina_questions = [q for q in test.questions if question_disciplines.get(q.id) == disciplina]
-                    
-                    # Calcular acertos específicos para esta disciplina
-                    correct_answers_disciplina = 0
-                    for answer in disciplina_answers:
-                        question = next((q for q in disciplina_questions if q.id == answer.question_id), None)
-                        if question:
-                            if EvaluationResultService.is_multiple_choice_question(question.question_type):
-                                is_correct = EvaluationResultService.check_multiple_choice_answer(answer.answer, question.correct_answer, question.alternatives)
-                                if is_correct:
-                                    correct_answers_disciplina += 1
-                            elif question.correct_answer:
-                                if str(answer.answer).strip().lower() == str(question.correct_answer).strip().lower():
-                                    correct_answers_disciplina += 1
-                    
-                    # Calcular proficiência específica para esta disciplina
-                    if len(disciplina_questions) > 0:
-                        proficiency_disciplina = EvaluationCalculator.calculate_proficiency(
-                            correct_answers=correct_answers_disciplina,
-                            total_questions=len(disciplina_questions),
-                            course_name=course_name,
-                            subject_name=disciplina
-                        )
-                        proficiencias_disciplina.append(proficiency_disciplina)
-            
-            if proficiencias_disciplina:
-                media_proficiencia = sum(proficiencias_disciplina) / len(proficiencias_disciplina)
-                disciplinas_proficiencia[disciplina]["total_proficiencia"] += sum(proficiencias_disciplina)
-                disciplinas_proficiencia[disciplina]["total_alunos"] += len(proficiencias_disciplina)
-                
-                disciplinas_proficiencia[disciplina]["por_turma"].append({
-                    "turma": turma_nome,
-                    "proficiencia": round_to_two_decimals(media_proficiencia)
-                })
-        
-        # Calcular dados gerais para esta turma (média das disciplinas específicas)
-        proficiencias_gerais_turma = []
-        for result in class_results:
-            student_id = result.student_id
-            if student_id in student_discipline_results:
-                # Calcular média das proficiências específicas por disciplina para este aluno
-                proficiencias_aluno = []
-                for disciplina in student_discipline_results[student_id].keys():
-                    disciplina_answers = student_discipline_results[student_id][disciplina]
-                    disciplina_questions = [q for q in test.questions if question_disciplines.get(q.id) == disciplina]
-                    
-                    # Calcular acertos específicos para esta disciplina
-                    correct_answers_disciplina = 0
-                    for answer in disciplina_answers:
-                        question = next((q for q in disciplina_questions if q.id == answer.question_id), None)
-                        if question:
-                            if EvaluationResultService.is_multiple_choice_question(question.question_type):
-                                is_correct = EvaluationResultService.check_multiple_choice_answer(answer.answer, question.correct_answer, question.alternatives)
-                                if is_correct:
-                                    correct_answers_disciplina += 1
-                            elif question.correct_answer:
-                                if str(answer.answer).strip().lower() == str(question.correct_answer).strip().lower():
-                                    correct_answers_disciplina += 1
-                    
-                    # Calcular proficiência específica para esta disciplina
-                    if len(disciplina_questions) > 0:
-                        proficiency_disciplina = EvaluationCalculator.calculate_proficiency(
-                            correct_answers=correct_answers_disciplina,
-                            total_questions=len(disciplina_questions),
-                            course_name=course_name,
-                            subject_name=disciplina
-                        )
-                        proficiencias_aluno.append(proficiency_disciplina)
-                
-                # Média das proficiências específicas
-                if proficiencias_aluno:
-                    media_proficiencia_aluno = sum(proficiencias_aluno) / len(proficiencias_aluno)
-                    proficiencias_gerais_turma.append(media_proficiencia_aluno)
-        
-        if proficiencias_gerais_turma:
-            media_proficiencia_geral_turma = sum(proficiencias_gerais_turma) / len(proficiencias_gerais_turma)
-            dados_gerais_por_turma[turma_nome].append({
-                "turma": turma_nome,
-                "proficiencia": round_to_two_decimals(media_proficiencia_geral_turma)
-            })
-            dados_gerais_total_proficiencia += sum(proficiencias_gerais_turma)
-            dados_gerais_total_alunos += len(proficiencias_gerais_turma)
-    
-    # Obter lista de TODAS as turmas de class_tests PRIMEIRO
-    todas_turmas_prof = set()
-    for class_test in class_tests:
-        turma_obj = Class.query.get(class_test.class_id)
-        if turma_obj:
-            todas_turmas_prof.add(turma_obj.name)
-
-    # Organizar resultado final
-    resultado_final = {}
-    for disciplina, dados in disciplinas_proficiencia.items():
-        media_geral_disciplina = dados["total_proficiencia"] / dados["total_alunos"] if dados["total_alunos"] > 0 else 0
-
-        # Agregar turmas com mesmo nome (somando proficiências e contando alunos)
-        turmas_agregadas = defaultdict(lambda: {"total_proficiencia": 0, "total_alunos": 0})
-        for t in dados["por_turma"]:
-            turma_nome = t["turma"]
-            proficiencia = t["proficiencia"]
-            # Assumindo que cada entrada representa a média de alunos, precisamos pesar igualmente
-            # Na verdade, precisamos acumular as proficiências e recalcular a média
-            turmas_agregadas[turma_nome]["total_proficiencia"] += proficiencia
-            turmas_agregadas[turma_nome]["total_alunos"] += 1  # Conta quantas vezes esta turma apareceu
-
-        # Garantir que TODAS as turmas apareçam, mesmo sem dados
-        turmas_disciplina_lista = []
-        for turma_nome in sorted(todas_turmas_prof):
-            if turma_nome in turmas_agregadas:
-                dados_turma = turmas_agregadas[turma_nome]
-                # Média das proficiências agregadas
-                media_prof = dados_turma["total_proficiencia"] / dados_turma["total_alunos"] if dados_turma["total_alunos"] > 0 else 0
-                turmas_disciplina_lista.append({
-                    "turma": turma_nome,
-                    "proficiencia": round_to_two_decimals(media_prof)
-                })
-            else:
-                turmas_disciplina_lista.append({
-                    "turma": turma_nome,
-                    "proficiencia": 0
-                })
-
-        resultado_final[disciplina] = {
-            "por_turma": turmas_disciplina_lista,
-            "media_geral": round_to_two_decimals(media_geral_disciplina)
-        }
-
-    # Adicionar dados gerais que englobam todas as disciplinas
-    # Garantir que TODAS as turmas sejam incluídas, mesmo que com valores zerados
-    media_geral_total = dados_gerais_total_proficiencia / dados_gerais_total_alunos if dados_gerais_total_alunos > 0 else 0
-
-    # Agregar dados gerais por nome de turma
-    turmas_gerais_agregadas = defaultdict(lambda: {"total_proficiencia": 0, "total_ocorrencias": 0})
-    for dados_list in dados_gerais_por_turma.values():
-        for dados in dados_list:
-            turma_nome = dados["turma"]
-            turmas_gerais_agregadas[turma_nome]["total_proficiencia"] += dados["proficiencia"]
-            turmas_gerais_agregadas[turma_nome]["total_ocorrencias"] += 1
-
-    # Criar entrada para cada turma, mesmo que não tenha dados gerais
-    dados_gerais_lista = []
-    for turma_nome in sorted(todas_turmas_prof):
-        if turma_nome in turmas_gerais_agregadas:
-            dados_turma = turmas_gerais_agregadas[turma_nome]
-            media_prof = dados_turma["total_proficiencia"] / dados_turma["total_ocorrencias"] if dados_turma["total_ocorrencias"] > 0 else 0
-            dados_gerais_lista.append({
-                "turma": turma_nome,
-                "proficiencia": round_to_two_decimals(media_prof)
-            })
-        else:
-            dados_gerais_lista.append({
-                "turma": turma_nome,
-                "proficiencia": 0
-            })
-
-    resultado_final["GERAL"] = {
-        "por_turma": dados_gerais_lista,
-        "media_geral": round_to_two_decimals(media_geral_total)
-    }
-
-    # Calcular média municipal por disciplina
-    media_municipal_por_disciplina = _calcular_media_municipal_por_disciplina(evaluation_id, question_disciplines)
-
-    # Ordenar disciplinas pela ordem de aparição na avaliação
-    ordem_disciplinas = _obter_ordem_disciplinas_avaliacao(test)
-    resultado_ordenado = OrderedDict()
-    
-    # Adicionar disciplinas na ordem de aparição
-    for disciplina in ordem_disciplinas:
-        if disciplina in resultado_final:
-            resultado_ordenado[disciplina] = resultado_final[disciplina]
-    
-    # Adicionar disciplinas que não estão na ordem (caso existam)
-    for disciplina, dados in resultado_final.items():
-        if disciplina not in resultado_ordenado and disciplina != "GERAL":
-            resultado_ordenado[disciplina] = dados
-    
-    # Adicionar "GERAL" sempre por último
-    if "GERAL" in resultado_final:
-        resultado_ordenado["GERAL"] = resultado_final["GERAL"]
-
-    return {
-        "por_disciplina": resultado_ordenado,
-        "media_municipal_por_disciplina": media_municipal_por_disciplina
-    }
+    ordem = _obter_ordem_disciplinas_avaliacao(test) if test else []
+    prof, _nota = build_online_proficiencia_nota(
+        evaluation_id,
+        class_tests,
+        scope_type="school",
+        disciplina_order=ordem,
+        include_municipal_by_subject=True,
+        media_municipal_fn=_calcular_media_municipal_por_disciplina,
+        alunos=alunos,
+    )
+    return prof
 
 
-def _calcular_nota_geral_por_escopo(evaluation_id: str, class_tests: List[ClassTest], scope_type: str) -> Dict[str, Any]:
+def _calcular_nota_geral_por_escopo(
+    evaluation_id: str,
+    class_tests: List[ClassTest],
+    scope_type: str,
+    alunos: str = "todos",
+) -> Dict[str, Any]:
     """
     Calcula nota geral por escopo (turma, escola ou município)
     
@@ -4916,591 +4585,90 @@ def _calcular_nota_geral_por_escopo(evaluation_id: str, class_tests: List[ClassT
         evaluation_id: ID da avaliação
         class_tests: Lista de turmas onde a avaliação foi aplicada
         scope_type: Tipo de escopo ('school', 'city', 'all')
+        alunos: filtro regular/adap/todos
     
     Returns:
         Dict com nota geral agrupada conforme o escopo
     """
     if scope_type == 'city' or scope_type == 'all':
-        return _calcular_nota_geral_por_municipio(evaluation_id, class_tests)
+        return _calcular_nota_geral_por_municipio(
+            evaluation_id, class_tests, alunos=alunos
+        )
     else:
-        return _calcular_nota_geral(evaluation_id, class_tests)
+        return _calcular_nota_geral(evaluation_id, class_tests, alunos=alunos)
 
 
-def _calcular_nota_geral_por_municipio(evaluation_id: str, class_tests: List[ClassTest]) -> Dict[str, Any]:
-    """
-    Calcula nota geral agrupada por escola (para relatório por município)
-    
-    Args:
-        evaluation_id: ID da avaliação
-        class_tests: Lista de turmas onde a avaliação foi aplicada
-    
-    Returns:
-        Dict com nota geral agrupada por escola
-    """
-    from app.models.skill import Skill
-    from app.services.evaluation_calculator import EvaluationCalculator
-    
-    # Buscar questões da avaliação para identificar disciplinas
+
+def _calcular_nota_geral_por_municipio(
+    evaluation_id: str,
+    class_tests: List[ClassTest],
+    alunos: str = "todos",
+) -> Dict[str, Any]:
+    """Nota por escola (município) via Regra B / EvaluationResult."""
+    from app.report_analysis.online_report_means import build_online_proficiencia_nota
+
     test = Test.query.get(evaluation_id)
-    if not test or not test.questions:
-        return {}
-    
-    # Buscar todas as habilidades para mapear ID -> disciplina
-    skills_dict = {}
-    skill_ids = set()
-    for question in test.questions:
-        if question.skill and question.skill.strip() and question.skill != '{}':
-            clean_skill_id = question.skill.replace('{', '').replace('}', '')
-            skill_ids.add(clean_skill_id)
-    
-    if skill_ids:
-        skills = Skill.query.filter(Skill.id.in_(skill_ids)).all()
-        skills_dict = {str(skill.id): skill for skill in skills}
-    
-    # Mapear questões para disciplinas
-    question_disciplines = {}
-    disciplinas_identificadas = set()
-    
-    for question in test.questions:
-        if question.skill and question.skill.strip() and question.skill != '{}':
-            clean_skill_id = question.skill.replace('{', '').replace('}', '')
-            skill_obj = skills_dict.get(clean_skill_id)
-            
-            if skill_obj and skill_obj.subject_id:
-                subject = Subject.query.get(skill_obj.subject_id)
-                if subject:
-                    question_disciplines[question.id] = subject.name
-                    disciplinas_identificadas.add(subject.name)
-            else:
-                question_disciplines[question.id] = "Disciplina Geral"
-                disciplinas_identificadas.add("Disciplina Geral")
-        else:
-            if test.subject_rel:
-                question_disciplines[question.id] = test.subject_rel.name
-                disciplinas_identificadas.add(test.subject_rel.name)
-            else:
-                question_disciplines[question.id] = "Disciplina Geral"
-                disciplinas_identificadas.add("Disciplina Geral")
-    
-    # Buscar resultados da avaliação
-    from sqlalchemy.orm import joinedload as jl
-    evaluation_results = EvaluationResult.query.options(
-        jl(EvaluationResult.student),
-        jl(EvaluationResult.student, Student.class_)
-        # ❌ REMOVIDO: jl(EvaluationResult.student, Student.class_, Class.school) - Class.school é property
-    ).filter_by(test_id=evaluation_id).all()
-
-    # Buscar respostas dos alunos
-    student_answers = StudentAnswer.query.filter_by(test_id=evaluation_id).all()
-
-    # Agrupar respostas por aluno e disciplina
-    student_discipline_results = defaultdict(lambda: defaultdict(list))
-    for answer in student_answers:
-        if answer.question_id in question_disciplines:
-            disciplina = question_disciplines[answer.question_id]
-            student_discipline_results[answer.student_id][disciplina].append(answer)
-
-    # Agrupar por escola e turma de aplicação (snapshot)
-    results_by_class, results_by_school, turmas = _agrupar_resultados_por_colocacao(evaluation_results, class_tests)
-    nomes_escolas = _mapa_nomes_escolas(results_by_school.keys())
-    turmas_por_escola = defaultdict(list)
-    for class_id in results_by_class:
-        turma = turmas.get(class_id)
-        if turma is not None and turma.school_id:
-            turmas_por_escola[str(turma.school_id)].append(class_id)
-
-    # Obter informações para cálculo
-    course_name = _obter_nome_curso(test)
-    use_simple_calculation = test.grade_calculation_type == 'simple'
-
-    # Calcular nota geral por escola e disciplina
-    # Obter ordem das disciplinas conforme aparecem na avaliação
-    ordem_disciplinas = _obter_ordem_disciplinas_avaliacao(test)
-    disciplinas_para_processar = ordem_disciplinas if ordem_disciplinas else list(disciplinas_identificadas)
-    
-    nota_por_disciplina = {}
-    
-    for disciplina in disciplinas_para_processar:
-        nota_por_disciplina[disciplina] = {
-            'por_escola': [],
-            'media_geral': 0.0
-        }
-        
-        total_nota = 0.0
-        total_escolas = 0
-        
-        for school_id, school_results in results_by_school.items():
-            if not school_results:
-                continue
-            
-            escola_nome = nomes_escolas.get(school_id, "Escola Desconhecida")
-            turmas_da_escola = turmas_por_escola.get(school_id, [])
-            
-            # Calcular nota por turma e depois SOMAR as turmas
-            soma_notas_turmas = 0.0
-            total_alunos = 0
-
-            for turma_id in turmas_da_escola:
-                turma_results = results_by_class[turma_id]
-                if turma_results:
-                    # Calcular nota média da turma para esta disciplina específica
-                    notas_alunos_turma = []
-                    for result in turma_results:
-                        student_id = result.student_id
-                        # Calcular nota específica desta disciplina para este aluno
-                        if student_id in student_discipline_results and disciplina in student_discipline_results[student_id]:
-                            disciplina_answers = student_discipline_results[student_id][disciplina]
-                            disciplina_questions = [q for q in test.questions if question_disciplines.get(q.id) == disciplina]
-
-                            # Calcular acertos específicos para esta disciplina
-                            correct_answers_disciplina = 0
-                            for answer in disciplina_answers:
-                                question = next((q for q in disciplina_questions if q.id == answer.question_id), None)
-                                if question:
-                                    if EvaluationResultService.is_multiple_choice_question(question.question_type):
-                                        is_correct = EvaluationResultService.check_multiple_choice_answer(answer.answer, question.correct_answer, question.alternatives)
-                                        if is_correct:
-                                            correct_answers_disciplina += 1
-                                    elif question.correct_answer:
-                                        if str(answer.answer).strip().lower() == str(question.correct_answer).strip().lower():
-                                            correct_answers_disciplina += 1
-
-                            # Calcular nota específica para esta disciplina
-                            if len(disciplina_questions) > 0:
-                                proficiency_disciplina = EvaluationCalculator.calculate_proficiency(
-                                    correct_answers=correct_answers_disciplina,
-                                    total_questions=len(disciplina_questions),
-                                    course_name=course_name,
-                                    subject_name=disciplina
-                                )
-                                grade_disciplina = EvaluationCalculator.calculate_grade(
-                                    proficiency=proficiency_disciplina,
-                                    course_name=course_name,
-                                    subject_name=disciplina,
-                                    use_simple_calculation=use_simple_calculation,
-                                    correct_answers=correct_answers_disciplina,
-                                    total_questions=len(disciplina_questions)
-                                )
-                                notas_alunos_turma.append(grade_disciplina)
-                                total_alunos += 1
-
-                    if notas_alunos_turma:
-                        media_turma = sum(notas_alunos_turma) / len(notas_alunos_turma)
-                        soma_notas_turmas += media_turma  # Somar as médias das turmas para depois calcular a média geral
-
-            # A nota da escola é a média das notas das turmas (não a soma)
-            if len(turmas_da_escola) > 0 and soma_notas_turmas > 0:
-                nota_escola = soma_notas_turmas / len(turmas_da_escola)
-            else:
-                nota_escola = 0.0
-            
-            nota_por_disciplina[disciplina]['por_escola'].append({
-                'escola': escola_nome,
-                'nota': round_to_two_decimals(nota_escola),
-                'total_alunos': total_alunos
-            })
-            
-            total_nota += nota_escola
-            total_escolas += 1
-        
-        # Calcular média geral
-        if total_escolas > 0:
-            nota_por_disciplina[disciplina]['media_geral'] = round_to_two_decimals(total_nota / total_escolas)
-    
-    # Adicionar seção GERAL que engloba todas as disciplinas
-    dados_gerais_por_escola_lista = []
-    for disciplina, dados in nota_por_disciplina.items():
-        for escola_data in dados['por_escola']:
-            escola_nome = escola_data['escola']
-            
-            # Buscar ou criar entrada para esta escola nos dados gerais
-            escola_existente = next((item for item in dados_gerais_por_escola_lista if item['escola'] == escola_nome), None)
-            if not escola_existente:
-                escola_existente = {
-                    'escola': escola_nome,
-                    'nota': 0,
-                    'total_alunos': 0
-                }
-                dados_gerais_por_escola_lista.append(escola_existente)
-            
-            # Somar a nota desta disciplina para esta escola
-            escola_existente['nota'] += escola_data.get('nota', escola_data.get('media', 0))
-            escola_existente['total_alunos'] += escola_data['total_alunos']
-    
-    # Calcular média geral por escola
-    for escola_data in dados_gerais_por_escola_lista:
-        if escola_data['total_alunos'] > 0:
-            escola_data['nota'] = round_to_two_decimals(escola_data['nota'] / len(nota_por_disciplina))
-    
-    # Adicionar seção GERAL
-    nota_por_disciplina["GERAL"] = {
-        "por_escola": dados_gerais_por_escola_lista,
-        "media_geral": round_to_two_decimals(sum(item['nota'] for item in dados_gerais_por_escola_lista) / len(dados_gerais_por_escola_lista)) if dados_gerais_por_escola_lista else 0
-    }
-    
-    # Ordenar disciplinas pela ordem de aparição na avaliação
-    ordem_disciplinas = _obter_ordem_disciplinas_avaliacao(test)
-    resultado_ordenado = OrderedDict()
-    
-    # Adicionar disciplinas na ordem de aparição
-    for disciplina in ordem_disciplinas:
-        if disciplina in nota_por_disciplina:
-            resultado_ordenado[disciplina] = nota_por_disciplina[disciplina]
-    
-    # Adicionar disciplinas que não estão na ordem (caso existam)
-    for disciplina, dados in nota_por_disciplina.items():
-        if disciplina not in resultado_ordenado and disciplina != "GERAL":
-            resultado_ordenado[disciplina] = dados
-    
-    # Adicionar "GERAL" sempre por último
-    if "GERAL" in nota_por_disciplina:
-        resultado_ordenado["GERAL"] = nota_por_disciplina["GERAL"]
-    
-    return {
-        'por_disciplina': resultado_ordenado
-    }
+    ordem = _obter_ordem_disciplinas_avaliacao(test) if test else []
+    _prof, nota = build_online_proficiencia_nota(
+        evaluation_id,
+        class_tests,
+        scope_type="city",
+        disciplina_order=ordem,
+        alunos=alunos,
+    )
+    return nota
 
 
-def _calcular_nota_geral(evaluation_id: str, class_tests: List[ClassTest]) -> Dict[str, Any]:
-    """Calcula nota geral por turma e disciplina"""
-    from app.models.skill import Skill
-    from app.services.evaluation_calculator import EvaluationCalculator
-    
-    # Buscar questões da avaliação para identificar disciplinas
+def _calcular_nota_geral(
+    evaluation_id: str,
+    class_tests: List[ClassTest],
+    alunos: str = "todos",
+) -> Dict[str, Any]:
+    """Nota por turma (escola) via Regra B / EvaluationResult."""
+    from app.report_analysis.online_report_means import build_online_proficiencia_nota
+
     test = Test.query.get(evaluation_id)
-    if not test or not test.questions:
-        return {}
-    
-    # Buscar todas as habilidades para mapear ID -> disciplina
-    skills_dict = {}
-    skill_ids = set()
-    for question in test.questions:
-        if question.skill and question.skill.strip() and question.skill != '{}':
-            clean_skill_id = question.skill.replace('{', '').replace('}', '')
-            skill_ids.add(clean_skill_id)
-    
-    if skill_ids:
-        skills = Skill.query.filter(Skill.id.in_(skill_ids)).all()
-        skills_dict = {str(skill.id): skill for skill in skills}
-    
-    # Mapear questões para disciplinas
-    question_disciplines = {}
-    disciplinas_identificadas = set()
-    for question in test.questions:
-        # Questões com skill: mapear via skill.subject_id
-        if question.skill and question.skill.strip() and question.skill != '{}':
-            clean_skill_id = question.skill.replace('{', '').replace('}', '')
-            skill_obj = skills_dict.get(clean_skill_id)
-            
-            if skill_obj and skill_obj.subject_id:
-                subject = Subject.query.get(skill_obj.subject_id)
-                if subject:
-                    question_disciplines[question.id] = subject.name
-                    disciplinas_identificadas.add(subject.name)
-                else:
-                    question_disciplines[question.id] = "Disciplina Geral"
-                    disciplinas_identificadas.add("Disciplina Geral")
-            else:
-                question_disciplines[question.id] = "Disciplina Geral"
-                disciplinas_identificadas.add("Disciplina Geral")
-        
-        # Questões sem skill: mapear para disciplina principal da avaliação
-        else:
-            if test.subject_rel:
-                question_disciplines[question.id] = test.subject_rel.name
-                disciplinas_identificadas.add(test.subject_rel.name)
-            else:
-                question_disciplines[question.id] = "Disciplina Geral"
-                disciplinas_identificadas.add("Disciplina Geral")
-    
-    # Buscar respostas dos alunos
-    student_answers = StudentAnswer.query.filter_by(test_id=evaluation_id).all()
-    
-    # Agrupar respostas por aluno e disciplina
-    student_discipline_results = defaultdict(lambda: defaultdict(list))
-    
-    for answer in student_answers:
-        if answer.question_id in question_disciplines:
-            disciplina = question_disciplines[answer.question_id]
-            student_discipline_results[answer.student_id][disciplina].append(answer)
-    
-    # Buscar resultados da avaliação para obter dados dos alunos
-    evaluation_results = EvaluationResult.query.options(
-        joinedload(EvaluationResult.student).joinedload(Student.class_)
-    ).filter_by(test_id=evaluation_id).all()
-    
-    # Agrupar por turma de aplicação (snapshot)
-    results_by_class, _, turmas = _agrupar_resultados_por_colocacao(evaluation_results, class_tests)
-    
-    # Calcular por turma e disciplina
-    disciplinas_notas = defaultdict(lambda: {
-        "por_turma": [],
-        "total_notas": 0,
-        "total_alunos": 0
-    })
-    
-    # Dados gerais que englobam todas as disciplinas
-    dados_gerais_por_turma = defaultdict(list)
-    dados_gerais_total_notas = 0
-    dados_gerais_total_alunos = 0
-    
-    # Obter informações do curso para cálculo
-    course_name = _obter_nome_curso(test)
-    use_simple_calculation = test.grade_calculation_type == 'simple'
-    
-    for class_test in class_tests:
-        class_id = class_test.class_id
-        class_results = results_by_class[class_id]
-        
-        turma_obj = turmas.get(class_id)
-        turma_nome = turma_obj.name if turma_obj is not None and turma_obj.name else "Turma Desconhecida"
-        
-        # Para cada disciplina, calcular nota específica
-        disciplinas_turma = set()
-        for result in class_results:
-            student_id = result.student_id
-            if student_id in student_discipline_results:
-                disciplinas_turma.update(student_discipline_results[student_id].keys())
-        
-        # Se não há disciplinas encontradas nesta turma, usar todas as disciplinas identificadas
-        # (para incluir turmas sem resultados, mostrando zeros)
-        if not disciplinas_turma:
-            disciplinas_turma = disciplinas_identificadas
-            logging.info(f"Turma {turma_nome} não tem resultados - usando todas as disciplinas disponíveis")
-        
-        for disciplina in disciplinas_turma:
-            # Calcular nota específica para esta disciplina e turma
-            notas_disciplina = []
-            
-            for result in class_results:
-                student_id = result.student_id
-                if student_id in student_discipline_results and disciplina in student_discipline_results[student_id]:
-                    # Calcular nota específica para esta disciplina
-                    disciplina_answers = student_discipline_results[student_id][disciplina]
-                    disciplina_questions = [q for q in test.questions if question_disciplines.get(q.id) == disciplina]
-                    
-                    # Calcular acertos específicos para esta disciplina
-                    correct_answers_disciplina = 0
-                    for answer in disciplina_answers:
-                        question = next((q for q in disciplina_questions if q.id == answer.question_id), None)
-                        if question:
-                            if EvaluationResultService.is_multiple_choice_question(question.question_type):
-                                is_correct = EvaluationResultService.check_multiple_choice_answer(answer.answer, question.correct_answer, question.alternatives)
-                                if is_correct:
-                                    correct_answers_disciplina += 1
-                            elif question.correct_answer:
-                                if str(answer.answer).strip().lower() == str(question.correct_answer).strip().lower():
-                                    correct_answers_disciplina += 1
-                    
-                    # Calcular proficiência específica para esta disciplina
-                    if len(disciplina_questions) > 0:
-                        proficiency_disciplina = EvaluationCalculator.calculate_proficiency(
-                            correct_answers=correct_answers_disciplina,
-                            total_questions=len(disciplina_questions),
-                            course_name=course_name,
-                            subject_name=disciplina
-                        )
-                        
-                        # Calcular nota específica para esta disciplina
-                        grade_disciplina = EvaluationCalculator.calculate_grade(
-                            proficiency=proficiency_disciplina,
-                            course_name=course_name,
-                            subject_name=disciplina,
-                            use_simple_calculation=use_simple_calculation,
-                            correct_answers=correct_answers_disciplina,
-                            total_questions=len(disciplina_questions)
-                        )
-                        
-                        notas_disciplina.append(grade_disciplina)
-            
-            if notas_disciplina:
-                media_nota = sum(notas_disciplina) / len(notas_disciplina)
-                disciplinas_notas[disciplina]["total_notas"] += sum(notas_disciplina)
-                disciplinas_notas[disciplina]["total_alunos"] += len(notas_disciplina)
-                
-                disciplinas_notas[disciplina]["por_turma"].append({
-                    "turma": turma_nome,
-                    "nota": round_to_two_decimals(media_nota)
-                })
-        
-        # Calcular dados gerais para esta turma (média das disciplinas específicas)
-        notas_gerais_turma = []
-        for result in class_results:
-            student_id = result.student_id
-            if student_id in student_discipline_results:
-                # Calcular média das notas específicas por disciplina para este aluno
-                notas_aluno = []
-                for disciplina in student_discipline_results[student_id].keys():
-                    disciplina_answers = student_discipline_results[student_id][disciplina]
-                    disciplina_questions = [q for q in test.questions if question_disciplines.get(q.id) == disciplina]
-                    
-                    # Calcular acertos específicos para esta disciplina
-                    correct_answers_disciplina = 0
-                    for answer in disciplina_answers:
-                        question = next((q for q in disciplina_questions if q.id == answer.question_id), None)
-                        if question:
-                            if EvaluationResultService.is_multiple_choice_question(question.question_type):
-                                is_correct = EvaluationResultService.check_multiple_choice_answer(answer.answer, question.correct_answer, question.alternatives)
-                                if is_correct:
-                                    correct_answers_disciplina += 1
-                            elif question.correct_answer:
-                                if str(answer.answer).strip().lower() == str(question.correct_answer).strip().lower():
-                                    correct_answers_disciplina += 1
-                    
-                    # Calcular proficiência específica para esta disciplina
-                    if len(disciplina_questions) > 0:
-                        proficiency_disciplina = EvaluationCalculator.calculate_proficiency(
-                            correct_answers=correct_answers_disciplina,
-                            total_questions=len(disciplina_questions),
-                            course_name=course_name,
-                            subject_name=disciplina
-                        )
-                        
-                        # Calcular nota específica para esta disciplina
-                        grade_disciplina = EvaluationCalculator.calculate_grade(
-                            proficiency=proficiency_disciplina,
-                            course_name=course_name,
-                            subject_name=disciplina,
-                            use_simple_calculation=use_simple_calculation,
-                            correct_answers=correct_answers_disciplina,
-                            total_questions=len(disciplina_questions)
-                        )
-                        
-                        notas_aluno.append(grade_disciplina)
-                
-                # Média das notas específicas
-                if notas_aluno:
-                    media_nota_aluno = sum(notas_aluno) / len(notas_aluno)
-                    notas_gerais_turma.append(media_nota_aluno)
-        
-        if notas_gerais_turma:
-            media_nota_geral_turma = sum(notas_gerais_turma) / len(notas_gerais_turma)
-            dados_gerais_por_turma[turma_nome].append({
-                "turma": turma_nome,
-                "nota": round_to_two_decimals(media_nota_geral_turma)
-            })
-            dados_gerais_total_notas += sum(notas_gerais_turma)
-            dados_gerais_total_alunos += len(notas_gerais_turma)
-    
-    # Obter lista de TODAS as turmas de class_tests PRIMEIRO
-    todas_turmas_nota = set()
-    for class_test in class_tests:
-        turma_obj = Class.query.get(class_test.class_id)
-        if turma_obj:
-            todas_turmas_nota.add(turma_obj.name)
-
-    # Organizar resultado final
-    resultado_final = {}
-    for disciplina, dados in disciplinas_notas.items():
-        media_geral_disciplina = dados["total_notas"] / dados["total_alunos"] if dados["total_alunos"] > 0 else 0
-
-        # Agregar turmas com mesmo nome (somando notas e contando alunos)
-        turmas_agregadas = defaultdict(lambda: {"total_notas": 0, "total_alunos": 0})
-        for t in dados["por_turma"]:
-            turma_nome = t["turma"]
-            nota = t["nota"]
-            turmas_agregadas[turma_nome]["total_notas"] += nota
-            turmas_agregadas[turma_nome]["total_alunos"] += 1  # Conta quantas vezes esta turma apareceu
-
-        # Garantir que TODAS as turmas apareçam, mesmo sem dados
-        turmas_disciplina_lista = []
-        for turma_nome in sorted(todas_turmas_nota):
-            if turma_nome in turmas_agregadas:
-                dados_turma = turmas_agregadas[turma_nome]
-                # Média das notas agregadas
-                media_nota = dados_turma["total_notas"] / dados_turma["total_alunos"] if dados_turma["total_alunos"] > 0 else 0
-                turmas_disciplina_lista.append({
-                    "turma": turma_nome,
-                    "nota": round_to_two_decimals(media_nota)
-                })
-            else:
-                turmas_disciplina_lista.append({
-                    "turma": turma_nome,
-                    "nota": 0
-                })
-
-        resultado_final[disciplina] = {
-            "por_turma": turmas_disciplina_lista,
-            "media_geral": round_to_two_decimals(media_geral_disciplina)
-        }
-
-    # Adicionar dados gerais que englobam todas as disciplinas
-    # Garantir que TODAS as turmas sejam incluídas, mesmo que com valores zerados
-    media_geral_total = dados_gerais_total_notas / dados_gerais_total_alunos if dados_gerais_total_alunos > 0 else 0
-
-    # Agregar dados gerais por nome de turma
-    turmas_gerais_agregadas = defaultdict(lambda: {"total_notas": 0, "total_ocorrencias": 0})
-    for dados_list in dados_gerais_por_turma.values():
-        for dados in dados_list:
-            turma_nome = dados["turma"]
-            turmas_gerais_agregadas[turma_nome]["total_notas"] += dados["nota"]
-            turmas_gerais_agregadas[turma_nome]["total_ocorrencias"] += 1
-
-    # Criar entrada para cada turma, mesmo que não tenha dados gerais
-    dados_gerais_notas_lista = []
-    for turma_nome in sorted(todas_turmas_nota):
-        if turma_nome in turmas_gerais_agregadas:
-            dados_turma = turmas_gerais_agregadas[turma_nome]
-            media_nota = dados_turma["total_notas"] / dados_turma["total_ocorrencias"] if dados_turma["total_ocorrencias"] > 0 else 0
-            dados_gerais_notas_lista.append({
-                "turma": turma_nome,
-                "nota": round_to_two_decimals(media_nota)
-            })
-        else:
-            dados_gerais_notas_lista.append({
-                "turma": turma_nome,
-                "nota": 0
-            })
-
-    resultado_final["GERAL"] = {
-        "por_turma": dados_gerais_notas_lista,
-        "media_geral": round_to_two_decimals(media_geral_total)
-    }
-
-    # Calcular média municipal por disciplina
-    media_municipal_por_disciplina = _calcular_media_municipal_nota_por_disciplina(evaluation_id, question_disciplines)
-
-    # Ordenar disciplinas pela ordem de aparição na avaliação
-    ordem_disciplinas = _obter_ordem_disciplinas_avaliacao(test)
-    resultado_ordenado = OrderedDict()
-    
-    # Adicionar disciplinas na ordem de aparição
-    for disciplina in ordem_disciplinas:
-        if disciplina in resultado_final:
-            resultado_ordenado[disciplina] = resultado_final[disciplina]
-    
-    # Adicionar disciplinas que não estão na ordem (caso existam)
-    for disciplina, dados in resultado_final.items():
-        if disciplina not in resultado_ordenado and disciplina != "GERAL":
-            resultado_ordenado[disciplina] = dados
-    
-    # Adicionar "GERAL" sempre por último
-    if "GERAL" in resultado_final:
-        resultado_ordenado["GERAL"] = resultado_final["GERAL"]
-
-    return {
-        "por_disciplina": resultado_ordenado,
-        "media_municipal_por_disciplina": media_municipal_por_disciplina
-    }
+    ordem = _obter_ordem_disciplinas_avaliacao(test) if test else []
+    _prof, nota = build_online_proficiencia_nota(
+        evaluation_id,
+        class_tests,
+        scope_type="school",
+        disciplina_order=ordem,
+        include_municipal_by_subject=True,
+        media_municipal_nota_fn=_calcular_media_municipal_nota_por_disciplina,
+        alunos=alunos,
+    )
+    return nota
 
 
-def _calcular_acertos_habilidade_por_escopo(evaluation_id: str, class_tests: List[ClassTest], scope_type: str) -> Dict[str, Any]:
+def _calcular_acertos_habilidade_por_escopo(
+    evaluation_id: str,
+    class_tests: List[ClassTest],
+    scope_type: str,
+    alunos: str = "todos",
+) -> Dict[str, Any]:
     """
     Calcula acertos por habilidade por escopo (turma, escola ou município).
 
     Sempre filtra pelas turmas já resolvidas em `class_tests` — o recorte
     (escola vs município) é definido por `_buscar_turmas_por_escopo`.
     """
-    return _calcular_acertos_habilidade(evaluation_id, class_tests)
+    return _calcular_acertos_habilidade(evaluation_id, class_tests, alunos=alunos)
 
 
-def _calcular_acertos_habilidade_por_municipio(evaluation_id: str, class_tests: List[ClassTest]) -> Dict[str, Any]:
+def _calcular_acertos_habilidade_por_municipio(
+    evaluation_id: str,
+    class_tests: List[ClassTest],
+    alunos: str = "todos",
+) -> Dict[str, Any]:
     """Acertos por habilidade filtrados pelas turmas do escopo (município, escola ou conjunto explícito)."""
-    return _calcular_acertos_habilidade(evaluation_id, class_tests)
+    return _calcular_acertos_habilidade(evaluation_id, class_tests, alunos=alunos)
 
 
 def _calcular_acertos_habilidade(
-    evaluation_id: str, class_tests: Optional[List[ClassTest]] = None
+    evaluation_id: str,
+    class_tests: Optional[List[ClassTest]] = None,
+    alunos: str = "todos",
 ) -> Dict[str, Any]:
     """Calcula acertos por habilidade e ranking organizados por disciplina.
 
@@ -5522,6 +4690,9 @@ def _calcular_acertos_habilidade(
         evaluation_results = EvaluationResult.query.options(
             joinedload(EvaluationResult.student)
         ).filter_by(test_id=str(evaluation_id)).all()
+        _, evaluation_results = _filtrar_evaluation_results_por_alunos(
+            evaluation_results, alunos=alunos
+        )
         results_by_class, _, _ = _agrupar_resultados_por_colocacao(evaluation_results, class_tests)
         participantes = {str(r.student_id) for rows in results_by_class.values() for r in rows}
         answers_query = answers_query.filter(StudentAnswer.student_id.in_(list(participantes)))

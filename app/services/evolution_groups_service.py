@@ -130,15 +130,31 @@ def _disciplinas_com_dados(results: List[Any]) -> set:
     return subjects
 
 
-def _resultados_para_geral_do_relatorio(group_results: List[Any]) -> List[Any]:
-    """Quem entra no Geral de /test/compare-groups.
+def _has_matematica_nos_resultados(results: List[Any]) -> Optional[bool]:
+    """True se algum subject_results indicar Matemática; None se não houver nome."""
+    saw_name = False
+    for result in results or []:
+        stored = getattr(result, "subject_results", None) or {}
+        if not isinstance(stored, dict):
+            continue
+        for data in stored.values():
+            if not isinstance(data, dict):
+                continue
+            name = str(data.get("subject_name") or "").strip()
+            if not name:
+                continue
+            saw_name = True
+            if "matem" in name.lower():
+                return True
+    return False if saw_name else None
 
-    AVISO (somente este relatório, 2026-11): não mostramos nota por disciplina.
-    O Geral da turma usa quem fez as duas quando as duas têm dados. Se a turma
-    só tiver uma disciplina neste ponto (ex.: 1º C fez Português e não fez
-    Matemática no diagnóstico), o Geral é essa disciplina. A nota virtual de
-    quem fez uma só já é a dessa disciplina. Resultados e a outra comparação
-    continuam exigindo o par completo (only_complete=True).
+
+def _resultados_para_geral_do_relatorio(group_results: List[Any]) -> List[Any]:
+    """Quem entra no Geral de /test/compare-groups (alinhado ao ResultadoEscopo).
+
+    Com merge ``only_complete=True``, a lista já traz só completos. Se ainda
+    houver atributo ``completo``, filtra; se o ponto tiver uma disciplina só,
+    mantém todos.
     """
     if not group_results:
         return group_results
@@ -278,15 +294,13 @@ class EvolutionGroupsService:
             if grupos and any(len(group) > 1 for group in grupos):
                 from app.services.evolution_points_service import build_comparison_points
 
-                # only_complete=False: guarda quem fez só uma disciplina para o
-                # Geral deste relatório. O corte por turma está em
-                # _resultados_para_geral_do_relatorio.
+                # GERAL alinhado ao ResultadoEscopo: só completos (Regra B).
                 materialized = build_comparison_points(
                     grupos,
                     escopo_calculo,
                     alunos_filtro=alunos_filtro,
                     parear=parear,
-                    only_complete=False,
+                    only_complete=True,
                 )
                 tests_with_dates = [
                     {"test": point.as_test(), "application_date": point.application_date}
@@ -442,14 +456,23 @@ class EvolutionGroupsService:
                         continue
 
                     course_name = _course_name_for_test(test)
+                    has_matematica = _has_matematica_nos_resultados(group_results)
+                    if has_matematica is None:
+                        title = (getattr(test, "title", None) or "").lower()
+                        if "matem" in title:
+                            has_matematica = True
                     avg_grade, avg_prof = hierarchical_mean_grade_and_proficiency(
                         group_results,
                         aggregation_level,
                         course_name=course_name,
                         subject_name="GERAL",
+                        has_matematica=has_matematica,
                     )
                     level = EvaluationCalculator.determine_classification(
-                        avg_prof, course_name, "GERAL"
+                        avg_prof,
+                        course_name,
+                        "GERAL",
+                        has_matematica=has_matematica,
                     )
                     points.append(
                         {

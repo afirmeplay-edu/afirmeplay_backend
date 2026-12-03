@@ -77,82 +77,62 @@ def test_hierarchical_geral_math_only_matches_subject_grade():
     assert media_nota_geral == media_nota_mat == 6.7
 
 
-def test_media_geral_media_das_disciplinas():
-    from app.routes.evaluation_results_routes import (
-        _aplicar_media_geral_das_disciplinas_grupo,
-        _media_geral_from_subject_statistics,
-        _media_geral_media_das_disciplinas,
-    )
+def test_geral_regra_b_nao_media_das_notas_dos_cards():
+    """GERAL = calculate_grade(média das profs), não média das notas disciplinares."""
+    from app.utils.decimal_helpers import round_to_two_decimals
 
-    rows = [
-        {"disciplina": "Português", "media_nota": 4.5, "media_proficiencia": 172.75},
-        {"disciplina": "Matemática", "media_nota": 6.7, "media_proficiencia": 235.63},
+    results = [
+        SimpleNamespace(
+            student_id="a1",
+            grade=0.0,
+            proficiency=0.0,
+            school_id_snapshot="s1",
+            class_id_snapshot="c1",
+            grade_id_snapshot="g1",
+            subject_results={
+                "pt": {"subject_name": "Português", "proficiency": 172.75, "grade": 4.5},
+                "mat": {"subject_name": "Matemática", "proficiency": 235.63, "grade": 6.7},
+            },
+        )
     ]
-    nota, prof = _media_geral_media_das_disciplinas(rows)
-    assert nota == 5.6
-    assert prof == round((172.75 + 235.63) / 2, 2)
-
-    stats = {
-        "subjects": {
-            "Português": {"average_grade": 4.5, "average_proficiency": 172.75},
-            "Matemática": {"average_grade": 6.7, "average_proficiency": 235.63},
-        }
-    }
-    assert _media_geral_from_subject_statistics(stats) == (
-        5.6,
-        round((172.75 + 235.63) / 2, 2),
+    nota, prof = hierarchical_mean_grade_and_proficiency(
+        results,
+        "turma",
+        course_name="Anos Iniciais",
+        subject_name="GERAL",
+        has_matematica=True,
     )
-
-    payload = {
-        "media_nota_geral": 6.4,
-        "media_proficiencia_geral": 226.0,
-        "por_disciplina": rows,
-    }
-    _aplicar_media_geral_das_disciplinas_grupo(payload, {"grupo": {"agrupado": True}})
-    assert payload["media_nota_geral"] == 5.6
-    assert payload["media_proficiencia_geral"] == round((172.75 + 235.63) / 2, 2)
+    media_prof = round_to_two_decimals((172.75 + 235.63) / 2)
+    assert round(prof, 2) == media_prof
+    assert nota == EC.calculate_grade(
+        media_prof, "Anos Iniciais", "GERAL", has_matematica=True
+    )
+    assert nota != 5.6  # média das notas (fórmula paralela antiga)
 
 
-def test_prova_isolada_uma_disciplina_geral_igual_ao_card():
+def test_aplicar_media_geral_das_disciplinas_nao_sobrescreve():
+    """Hook legado virou no-op: GERAL permanece o valor Regra B já calculado."""
     from app.routes.evaluation_results_routes import (
         _aplicar_media_geral_das_disciplinas_grupo,
     )
 
     payload = {
-        "media_nota_geral": 5.86,
-        "media_proficiencia_geral": 210.1,
-        "por_disciplina": [
-            {"disciplina": "Português", "media_nota": 5.97, "media_proficiencia": 213.3},
-        ],
-    }
-    _aplicar_media_geral_das_disciplinas_grupo(payload, {})
-    assert payload["media_nota_geral"] == 5.97
-    assert payload["media_proficiencia_geral"] == 213.3
-
-
-def test_prova_isolada_duas_disciplinas_geral_media_dos_cards():
-    from app.routes.evaluation_results_routes import (
-        _aplicar_media_geral_das_disciplinas_grupo,
-    )
-
-    payload = {
-        "media_nota_geral": 6.4,
-        "media_proficiencia_geral": 226.0,
+        "media_nota_geral": 5.5,
+        "media_proficiencia_geral": 204.19,
         "por_disciplina": [
             {"disciplina": "Português", "media_nota": 4.5, "media_proficiencia": 172.75},
             {"disciplina": "Matemática", "media_nota": 6.7, "media_proficiencia": 235.63},
         ],
     }
-    _aplicar_media_geral_das_disciplinas_grupo(payload, None)
-    assert payload["media_nota_geral"] == 5.6
-    assert payload["media_proficiencia_geral"] == round((172.75 + 235.63) / 2, 2)
+    _aplicar_media_geral_das_disciplinas_grupo(payload, {"grupo": {"agrupado": True}})
+    assert payload["media_nota_geral"] == 5.5
+    assert payload["media_proficiencia_geral"] == 204.19
 
 
-def test_analise_ia_prova_isolada_geral_igual_ao_card(monkeypatch):
+def test_anexar_cards_nao_altera_geral(monkeypatch):
     from app.routes import evaluation_results_routes as routes
 
-    def _cards(_class_tests, scope_info, _nivel):
-        assert not (scope_info or {}).get("grupo")
+    def _cards(_class_tests, scope_info, _nivel, matriculados=None):
         return [
             {"disciplina": "Português", "media_nota": 5.97, "media_proficiencia": 213.3},
         ]
@@ -168,5 +148,6 @@ def test_analise_ia_prova_isolada_geral_igual_ao_card(monkeypatch):
     }
     routes._anexar_cards_e_media_geral(payload, [], {}, "municipio")
     assert payload["por_disciplina"][0]["disciplina"] == "Português"
-    assert payload["media_nota_geral"] == 5.97
-    assert payload["media_proficiencia_geral"] == 213.3
+    # GERAL permanece o já calculado (Regra B / ResultadoEscopo).
+    assert payload["media_nota_geral"] == 5.86
+    assert payload["media_proficiencia_geral"] == 210.1

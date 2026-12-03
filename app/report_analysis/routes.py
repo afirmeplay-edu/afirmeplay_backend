@@ -3,24 +3,24 @@
 Rotas refatoradas para relatórios com processamento assíncrono
 
 ==============================================================
-RELATÓRIOS QUE USAM ESTE ARQUIVO:
-  - Análise das Avaliações  (frontend: AnaliseAvaliacoes / analise-avaliacoes)
-  - Relatório Escolar       (frontend: RelatorioEscolar)
+RELATÓRIOS NO FRONT × ROTAS DESTE ARQUIVO:
+  - Análise das Avaliações (front: AnaliseAvaliacoes / analise-avaliacoes)
+      GET  /reports/dados-json/<evaluation_id>
+      GET  /reports/status/<evaluation_id>
+      POST /reports/force-rebuild/<evaluation_id>
+  - Relatório Escolar e outros podem reutilizar as mesmas rotas.
+  - Resultados (front) NÃO fica aqui → /evaluation-results/* em evaluation_results_routes.py
 
-ROTAS EXPOSTAS:
-  GET  /reports/dados-json/<evaluation_id>        → retorna payload do relatório (ou HTTP 202 se ainda processando)
-  GET  /reports/status/<evaluation_id>            → polling de status (usado pelo frontend para aguardar)
-  POST /reports/force-rebuild/<evaluation_id>     → força reprocessamento manual (somente admin)
+Query comum:
+  alunos=todos|regular|regular_adap|adap  (mesmo contrato de Resultados)
 
-ARQUIVOS RELACIONADOS AO SISTEMA DE RELATÓRIOS:
-  app/report_analysis/routes.py       ← este arquivo (rotas Flask)
-  app/report_analysis/tasks.py        → tasks Celery de geração assíncrona
-  app/report_analysis/services.py     → ReportAggregateService (leitura/escrita do cache no banco)
-  app/report_analysis/calculations.py → re-exporta funções de cálculo de report_routes.py
-  app/report_analysis/debounce.py     → debounce Redis (evita tasks duplicadas)
-  app/report_analysis/celery_app.py   → configuração do Celery
-  app/routes/report_routes.py         → funções de cálculo + _determinar_escopo_por_role
-  app/routes/evaluation_results_routes.py → dados tabulares (/avaliacoes e /opcoes-filtros)
+ARQUIVOS RELACIONADOS:
+  app/report_analysis/routes.py       ← este arquivo
+  app/report_analysis/tasks.py
+  app/report_analysis/services.py
+  app/routes/report_routes.py
+  app/routes/evaluation_results_routes.py → Resultados
+  docs/ARQUITETURA_RESULTADOS_RELATORIOS.md
 ==============================================================
 """
 
@@ -181,24 +181,23 @@ bp = Blueprint('report_analysis', __name__, url_prefix='/reports')
 @role_required("admin", "professor", "coordenador", "diretor", "tecadm")
 def dados_json(evaluation_id: str):
     """
-    Retorna os dados do relatório em JSON formatado para o frontend.
-    
-    REFATORADO: Não executa cálculos pesados. Apenas retorna cache ou status.
-    
-    Args:
-        evaluation_id: ID da avaliação
-    
+    Análise das Avaliações (front) — payload JSON do relatório.
+
+    Não executa cálculos pesados: retorna cache ou HTTP 202 + rebuild.
+
     Query Parameters:
-        school_id: ID da escola (opcional)
-        city_id: ID do município (opcional)
-        report_entity_type: opcional; use ``answer_sheet`` para relatório de cartão-resposta (gabarito).
-    
-    Returns:
-        - HTTP 200: Relatório pronto com dados completos
-        - HTTP 202: Relatório sendo processado (status: "processing")
-        - HTTP 404: Avaliação não encontrada ou sem permissão
+        school_id / city_id: escopo geográfico
+        alunos: ``todos`` | ``regular`` | ``regular_adap`` | ``adap``
+            (mesmo contrato de GET /evaluation-results/avaliacoes)
+        report_entity_type: ``answer_sheet`` para cartão-resposta
     """
     try:
+        from app.services.alunos_resultado_filtro import (
+            ALUNOS_FILTROS,
+            AlunosFiltroInvalido,
+            parse_alunos_filtro,
+        )
+
         # Obter usuário e escopo primeiro (multi-tenant: schema deve ser definido antes de query em Test)
         user = get_current_user_from_token()
         if not user:
@@ -206,11 +205,20 @@ def dados_json(evaluation_id: str):
         
         school_id_raw = request.args.get('school_id')
         city_id = request.args.get('city_id')
+        try:
+            alunos_filtro = parse_alunos_filtro(request.args.get("alunos"))
+        except AlunosFiltroInvalido as exc:
+            return jsonify({"error": str(exc), "opcoes": list(ALUNOS_FILTROS)}), 400
         
         try:
             scope_type, scope_ref_id = _determinar_escopo_por_role(user, school_id_raw, city_id)
         except ValueError as e:
             return jsonify({"error": str(e)}), 400
+
+        # Cache separado por universo de alunos (compose_scope_id).
+        cache_scope_id = ReportAggregateService.compose_scope_id(
+            scope_ref_id, alunos=alunos_filtro
+        )
         
         schema = _resolve_report_schema(scope_type, scope_ref_id, city_id)
         if not schema:
@@ -256,13 +264,25 @@ def dados_json(evaluation_id: str):
         # Forçar refresh para garantir que estamos lendo dados atualizados do banco
         # Isso resolve problemas de cache quando o worker atualiza os dados
         db.session.expire_all()
-        aggregate = ReportAggregateService.get(evaluation_id, scope_type, scope_ref_id)
-        status = ReportAggregateService.get_status(evaluation_id, scope_type, scope_ref_id)
+        aggregate = ReportAggregateService.get(evaluation_id, scope_type, cache_scope_id)
+        # Cache anterior à Regra B (sem metadados.calc_rule) precisa rebuild.
+        if (
+            aggregate
+            and aggregate.payload
+            and not aggregate.is_dirty
+            and ((aggregate.payload.get("metadados") or {}).get("calc_rule") != "regra_b_v1")
+        ):
+            try:
+                ReportAggregateService.mark_dirty(evaluation_id, scope_type, cache_scope_id)
+                db.session.expire_all()
+            except Exception as e:
+                logger.warning("Falha ao invalidar cache legado do relatório: %s", e)
+        status = ReportAggregateService.get_status(evaluation_id, scope_type, cache_scope_id)
         
         # Se não está pronto, disparar task (com debounce) e retornar status
         if status['status'] != 'ready':
-            print(f"[ROUTES] 🔄 Relatório não está pronto para {scope_type}:{scope_ref_id}. Disparando rebuild.")
-            logger.info(f"Relatório não está pronto para {scope_type}:{scope_ref_id}. Disparando rebuild.")
+            print(f"[ROUTES] 🔄 Relatório não está pronto para {scope_type}:{cache_scope_id}. Disparando rebuild.")
+            logger.info(f"Relatório não está pronto para {scope_type}:{cache_scope_id}. Disparando rebuild.")
             
             # Disparar task assíncrona (com debounce). Passar city_id para scope school/city evita query em School no worker.
             city_id_for_task = (
@@ -271,8 +291,17 @@ def dados_json(evaluation_id: str):
                 or user.get('city_id')                             # diretor/coordenador/professor: city_id do token
             )
             try:
-                print(f"[ROUTES] 📤 Enviando task trigger_rebuild_if_needed.delay({evaluation_id}, {scope_type}, {scope_ref_id}, city_id={city_id_for_task})")
-                task_result = trigger_rebuild_if_needed.delay(evaluation_id, scope_type, scope_ref_id, city_id_for_task)
+                print(
+                    f"[ROUTES] 📤 Enviando task trigger_rebuild_if_needed.delay("
+                    f"{evaluation_id}, {scope_type}, {cache_scope_id}, city_id={city_id_for_task}, alunos={alunos_filtro})"
+                )
+                task_result = trigger_rebuild_if_needed.delay(
+                    evaluation_id,
+                    scope_type,
+                    cache_scope_id,
+                    city_id_for_task,
+                    alunos_filtro,
+                )
                 print(f"[ROUTES] ✅ Task enviada com sucesso! Task ID: {task_result.id}")
             except Exception as e:
                 print(f"[ROUTES] ❌ Erro ao disparar task de rebuild: {type(e).__name__}: {str(e)}")
@@ -289,15 +318,26 @@ def dados_json(evaluation_id: str):
                 "last_update": status['last_update'].isoformat() if status['last_update'] else None,
                 "evaluation_id": evaluation_id,
                 "scope_type": scope_type,
-                "scope_id": scope_ref_id
+                "scope_id": cache_scope_id,
+                "filtros_aplicados": {"alunos": alunos_filtro},
+                "filtros_alunos_opcoes": list(ALUNOS_FILTROS),
             }), 202  # HTTP 202 Accepted
         
         # Relatório está pronto - retornar dados
-        payload = aggregate.payload or {}
+        payload = dict(aggregate.payload or {})
         ai_analysis = aggregate.ai_analysis or {}
         
         # Adicionar análise de IA ao payload
         payload['analise_ia'] = ai_analysis
+        payload.setdefault("filtros_aplicados", {})
+        if isinstance(payload["filtros_aplicados"], dict):
+            payload["filtros_aplicados"]["alunos"] = alunos_filtro
+        metadados = payload.get("metadados") or {}
+        if isinstance(metadados, dict):
+            metadados = dict(metadados)
+            metadados["alunos"] = alunos_filtro
+            metadados["filtros_alunos_opcoes"] = list(ALUNOS_FILTROS)
+            payload["metadados"] = metadados
         
         return jsonify({
             "status": "ready",
@@ -314,20 +354,18 @@ def dados_json(evaluation_id: str):
 @role_required("admin", "professor", "coordenador", "diretor", "tecadm")
 def get_report_status(evaluation_id: str):
     """
-    Retorna apenas o status do relatório (útil para polling).
-    
-    Args:
-        evaluation_id: ID da avaliação
-    
-    Query Parameters:
-        school_id: ID da escola (opcional)
-        city_id: ID do município (opcional)
-        report_entity_type: opcional; ``answer_sheet`` para cartão-resposta.
-    
-    Returns:
-        JSON com status do relatório
+    Análise das Avaliações — polling de status do relatório.
+
+    Query: school_id, city_id, alunos (todos|regular|regular_adap|adap),
+    report_entity_type=answer_sheet.
     """
     try:
+        from app.services.alunos_resultado_filtro import (
+            ALUNOS_FILTROS,
+            AlunosFiltroInvalido,
+            parse_alunos_filtro,
+        )
+
         # Obter usuário e parâmetros primeiro (multi-tenant: schema deve ser definido antes de query em Test)
         user = get_current_user_from_token()
         if not user:
@@ -335,11 +373,19 @@ def get_report_status(evaluation_id: str):
         
         school_id_raw = request.args.get('school_id')
         city_id = request.args.get('city_id')
+        try:
+            alunos_filtro = parse_alunos_filtro(request.args.get("alunos"))
+        except AlunosFiltroInvalido as exc:
+            return jsonify({"error": str(exc), "opcoes": list(ALUNOS_FILTROS)}), 400
         
         try:
             scope_type, scope_ref_id = _determinar_escopo_por_role(user, school_id_raw, city_id)
         except ValueError as e:
             return jsonify({"error": str(e)}), 400
+
+        cache_scope_id = ReportAggregateService.compose_scope_id(
+            scope_ref_id, alunos=alunos_filtro
+        )
         
         schema = _resolve_report_schema(scope_type, scope_ref_id, city_id)
         if not schema:
@@ -367,14 +413,15 @@ def get_report_status(evaluation_id: str):
         # Obter status
         # Forçar refresh para garantir que estamos lendo dados atualizados do banco
         db.session.expire_all()
-        status = ReportAggregateService.get_status(evaluation_id, scope_type, scope_ref_id)
+        status = ReportAggregateService.get_status(evaluation_id, scope_type, cache_scope_id)
         
         return jsonify({
             **status,
             "last_update": status['last_update'].isoformat() if status['last_update'] else None,
             "evaluation_id": evaluation_id,
             "scope_type": scope_type,
-            "scope_id": scope_ref_id
+            "scope_id": cache_scope_id,
+            "filtros_aplicados": {"alunos": alunos_filtro},
         }), 200
         
     except Exception as e:
@@ -387,24 +434,34 @@ def get_report_status(evaluation_id: str):
 @role_required("admin")
 def force_rebuild(evaluation_id: str):
     """
-    Força rebuild manual de um relatório (apenas admin).
-    Útil quando relatório fica travado em "processing".
-    
-    Query Parameters:
-        school_id: ID da escola (opcional)
-        city_id: ID do município (opcional)
-        sync: bool (default: false) - Se true, processa síncrono
+    Análise das Avaliações — força rebuild manual (admin).
+
+    Query: school_id, city_id, alunos, sync.
     """
     try:
+        from app.services.alunos_resultado_filtro import (
+            ALUNOS_FILTROS,
+            AlunosFiltroInvalido,
+            parse_alunos_filtro,
+        )
+
         user = get_current_user_from_token()
         school_id = request.args.get('school_id')
         city_id = request.args.get('city_id')
         use_sync = request.args.get('sync', 'false').lower() == 'true'
+        try:
+            alunos_filtro = parse_alunos_filtro(request.args.get("alunos"))
+        except AlunosFiltroInvalido as exc:
+            return jsonify({"error": str(exc), "opcoes": list(ALUNOS_FILTROS)}), 400
         
         try:
             scope_type, scope_ref_id = _determinar_escopo_por_role(user, school_id, city_id)
         except ValueError as e:
             return jsonify({"error": str(e)}), 400
+
+        cache_scope_id = ReportAggregateService.compose_scope_id(
+            scope_ref_id, alunos=alunos_filtro
+        )
         
         schema = _resolve_report_schema(scope_type, scope_ref_id, city_id)
         if not schema:
@@ -456,7 +513,7 @@ def force_rebuild(evaluation_id: str):
         
         # Limpar debounce
         ReportDebounceService.clear_debounce(
-            evaluation_id, scope_type=scope_type, scope_id=scope_ref_id, kind="test"
+            evaluation_id, scope_type=scope_type, scope_id=cache_scope_id, kind="test"
         )
         
         city_id_for_rebuild = (
@@ -468,7 +525,13 @@ def force_rebuild(evaluation_id: str):
         if use_sync:
             # Processar síncrono
             from app.report_analysis.tasks import rebuild_report_for_scope
-            result = rebuild_report_for_scope(evaluation_id, scope_type, scope_ref_id, city_id_for_rebuild)
+            result = rebuild_report_for_scope(
+                evaluation_id,
+                scope_type,
+                cache_scope_id,
+                city_id_for_rebuild,
+                alunos_filtro,
+            )
             
             if result.get('success'):
                 return jsonify({
@@ -483,14 +546,21 @@ def force_rebuild(evaluation_id: str):
         else:
             # Processar assíncrono
             from app.report_analysis.tasks import rebuild_report_for_scope
-            task = rebuild_report_for_scope.delay(evaluation_id, scope_type, scope_ref_id, city_id_for_rebuild)
+            task = rebuild_report_for_scope.delay(
+                evaluation_id,
+                scope_type,
+                cache_scope_id,
+                city_id_for_rebuild,
+                alunos_filtro,
+            )
             
             return jsonify({
                 "message": "Rebuild forçado agendado",
                 "task_id": task.id,
                 "evaluation_id": evaluation_id,
                 "scope_type": scope_type,
-                "scope_id": scope_ref_id
+                "scope_id": cache_scope_id,
+                "filtros_aplicados": {"alunos": alunos_filtro},
             }), 200
             
     except Exception as e:

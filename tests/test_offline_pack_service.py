@@ -56,6 +56,109 @@ class TestOfflinePackCodeHelpers(unittest.TestCase):
         self.assertEqual(svc.registry_lookup_key(norm), norm)
         self.assertNotEqual(svc.registry_lookup_key(norm), svc.hash_code(norm))
 
+    def test_schema_name_to_city_id_roundtrip(self):
+        city_id = "9a2f95ed-9f70-4863-a5f1-1b6c6c262b0d"
+        from app.utils.tenant_middleware import city_id_to_schema_name
+
+        schema = city_id_to_schema_name(city_id)
+        self.assertEqual(svc._schema_name_to_city_id(schema), city_id)
+
+
+class TestEnsureRegistryRow(unittest.TestCase):
+    @patch.object(svc, "MobileOfflinePackRegistry")
+    @patch.object(svc, "db")
+    def test_raises_when_row_not_readable_after_insert(self, mock_db, mock_reg_model):
+        mock_reg_model.query.filter_by.return_value.first.return_value = None
+        mock_db.session.execute.return_value = None
+        mock_db.session.flush.return_value = None
+
+        with self.assertRaises(RuntimeError) as ctx:
+            svc.ensure_registry_row(
+                "city-1",
+                "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+                "D5RACFXUWW9R",
+            )
+        self.assertIn("índice público", str(ctx.exception).lower())
+        mock_db.session.execute.assert_called_once()
+
+    @patch.object(svc, "MobileOfflinePackRegistry")
+    @patch.object(svc, "db")
+    def test_returns_existing_matching_row(self, mock_db, mock_reg_model):
+        existing = MagicMock()
+        existing.pack_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        existing.city_id = "city-1"
+        mock_reg_model.query.filter_by.return_value.first.return_value = existing
+
+        got = svc.ensure_registry_row(
+            "city-1",
+            "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+            "D5RACFXUWW9R",
+        )
+        self.assertIs(got, existing)
+        mock_db.session.execute.assert_not_called()
+
+
+class TestRecoverRegistry(unittest.TestCase):
+    @patch.object(svc, "ensure_registry_row")
+    @patch.object(svc, "_find_packs_in_city_schemas")
+    @patch.object(svc, "find_registry_by_normalized", return_value=None)
+    def test_recover_writes_plain_key_from_activation_hit(
+        self, _find_reg, mock_find_packs, mock_ensure
+    ):
+        mock_find_packs.return_value = [
+            ("city-1", "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+        ]
+        expected = MagicMock()
+        mock_ensure.return_value = expected
+
+        got = svc.recover_registry_for_normalized("D5RACFXUWW9R")
+        self.assertIs(got, expected)
+        mock_ensure.assert_called_once_with(
+            "city-1",
+            "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+            "D5RACFXUWW9R",
+        )
+
+    @patch.object(svc, "ensure_registry_row")
+    @patch.object(svc, "_find_packs_in_city_schemas")
+    @patch.object(svc, "find_registry_by_normalized", return_value=None)
+    def test_recover_ambiguous_returns_none(
+        self, _find_reg, mock_find_packs, mock_ensure
+    ):
+        mock_find_packs.return_value = [
+            ("city-1", "pack-1"),
+            ("city-2", "pack-2"),
+        ]
+        got = svc.recover_registry_for_normalized("D5RACFXUWW9R")
+        self.assertIsNone(got)
+        mock_ensure.assert_not_called()
+
+    @patch.object(svc, "ensure_registry_row")
+    @patch.object(svc, "resolve_school_ids")
+    @patch.object(svc, "MobileOfflinePackRegistry")
+    @patch.object(svc, "MobileOfflinePackCode")
+    @patch.object(svc, "db")
+    def test_register_aborts_when_ensure_fails(
+        self, mock_db, mock_pack_model, mock_reg_model, _resolve, mock_ensure
+    ):
+        mock_pack_model.query.filter_by.return_value.first.return_value = None
+        mock_reg_model.query.filter_by.return_value.first.return_value = None
+        mock_db.session.add = MagicMock()
+        mock_db.session.flush = MagicMock()
+        mock_ensure.side_effect = RuntimeError(
+            "falha ao registar índice público do código; o pacote não ficaria resgatável no app"
+        )
+
+        with self.assertRaises(RuntimeError) as ctx:
+            svc.register_offline_pack(
+                city_id="city-1",
+                created_by_user_id="user-1",
+                scope={"school_ids": ["s1"]},
+                max_redemptions=10,
+                ttl_hours=48,
+            )
+        self.assertIn("índice público", str(ctx.exception).lower())
+
 
 class TestRedeemStudentKeys(unittest.TestCase):
     @patch.object(svc, "_enrolled_student_ids", return_value={"fica", "sem-vinculo"})

@@ -4,24 +4,13 @@ Serviço de gerenciamento de cache de relatórios agregados
 Refatorado para não executar cálculos (apenas consulta cache)
 
 ==============================================================
-RELATÓRIOS QUE USAM ESTE ARQUIVO:
-  - Análise das Avaliações  (frontend: AnaliseAvaliacoes / analise-avaliacoes)
-  - Relatório Escolar       (frontend: RelatorioEscolar)
+RELATÓRIOS NO FRONT:
+  - Análise das Avaliações → cache de /reports/dados-json
+  - Relatório Escolar e outros podem reutilizar.
+  - Resultados → não usa este cache (/evaluation-results).
 
-RESPONSABILIDADE:
-  Camada de acesso ao banco para os aggregates de relatório.
-  Lê e grava os resultados calculados pelas tasks Celery.
-  NÃO executa cálculos — apenas persiste/consulta cache.
-
-ARQUIVOS RELACIONADOS AO SISTEMA DE RELATÓRIOS:
-  app/report_analysis/routes.py       → rotas Flask
-  app/report_analysis/tasks.py        → tasks Celery que gravam via este serviço
-  app/report_analysis/services.py     ← este arquivo
-  app/report_analysis/calculations.py → re-exporta funções de cálculo de report_routes.py
-  app/report_analysis/debounce.py     → debounce Redis (evita tasks duplicadas)
-  app/report_analysis/celery_app.py   → configuração do Celery
-  app/routes/report_routes.py         → funções de cálculo + _determinar_escopo_por_role
-  app/routes/evaluation_results_routes.py → dados tabulares (/avaliacoes e /opcoes-filtros)
+RESPONSABILIDADE: persistir/consultar aggregates (sem calcular).
+``compose_scope_id`` / ``parse_composed_scope_id`` separam cache por ``alunos``.
 ==============================================================
 """
 
@@ -53,7 +42,12 @@ class ReportAggregateService:
         if scope_type not in {"overall", "city", "school", "teacher"}:
             logger.warning("Scope type inválido recebido: %s. Usando 'overall'.", scope_type)
             scope_type = "overall"
-        return scope_type, scope_id if scope_type != "overall" else None
+        if scope_type != "overall":
+            return scope_type, scope_id
+        # Preserva chave composta (ex.: overall|a=regular); limpa só id geográfico nulo.
+        if scope_id and ("|" in str(scope_id) or str(scope_id).startswith("overall")):
+            return scope_type, scope_id
+        return scope_type, None
 
     @classmethod
     def get(cls, test_id: str, scope_type: str = "overall", scope_id: Optional[str] = None) -> Optional[ReportAggregate]:
@@ -327,6 +321,25 @@ class ReportAggregateService:
             return base_scope_id
         prefix = base_scope_id or "overall"
         return f"{prefix}|{'|'.join(parts)}"
+
+    @staticmethod
+    def parse_composed_scope_id(scope_id: Optional[str]) -> tuple[Optional[str], str]:
+        """
+        Extrai ``(base_scope_id, alunos)`` de chave gerada por ``compose_scope_id``.
+
+        Ex.: ``d0ca…|a=regular`` → ``("d0ca…", "regular")``.
+        """
+        if scope_id is None or str(scope_id).strip() == "":
+            return None, "todos"
+        parts = str(scope_id).strip().split("|")
+        base_raw = parts[0]
+        alunos = "todos"
+        for part in parts[1:]:
+            if part.startswith("a="):
+                alunos = (part[2:] or "todos").strip().lower() or "todos"
+        if base_raw in {"", "overall", "None", "null"}:
+            return None, alunos
+        return base_raw, alunos
 
     @classmethod
     def invalidate_for_test(cls, test_id: str, commit: bool = True) -> None:

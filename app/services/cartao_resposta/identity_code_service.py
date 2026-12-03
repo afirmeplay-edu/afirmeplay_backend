@@ -20,6 +20,65 @@ from app.services.cartao_resposta.identity_grid import (
 logger = logging.getLogger(__name__)
 
 _MAX_CODE_ATTEMPTS = 32
+_IDENTITY_CODES_MIGRATION = "20261127_identity_codes"
+_IDENTITY_CODES_TABLE = "answer_sheet_identity_codes"
+
+
+class IdentityCodeTableMissingError(RuntimeError):
+    """Tabela answer_sheet_identity_codes ausente no schema do tenant."""
+
+    def __init__(self, schema: Optional[str] = None, original: Optional[BaseException] = None):
+        schema_label = schema or "desconhecido"
+        message = (
+            f"Tabela {_IDENTITY_CODES_TABLE} ausente no schema '{schema_label}'. "
+            f"Aplique a migração Alembic {_IDENTITY_CODES_MIGRATION} neste município."
+        )
+        super().__init__(message)
+        self.schema = schema
+        self.original = original
+
+
+def _current_schema() -> Optional[str]:
+    try:
+        from sqlalchemy import text
+        row = db.session.execute(text("SELECT current_schema()")).scalar()
+        return str(row) if row else None
+    except Exception:
+        try:
+            db.session.rollback()
+        except Exception:
+            pass
+        return None
+
+
+def _is_undefined_table_error(exc: BaseException) -> bool:
+    msg = str(exc).lower()
+    if _IDENTITY_CODES_TABLE in msg and (
+        "does not exist" in msg
+        or "não existe" in msg
+        or "undefinedtable" in msg.replace(" ", "")
+    ):
+        return True
+    orig = getattr(exc, "orig", None)
+    if orig is not None and orig is not exc:
+        return _is_undefined_table_error(orig)
+    return False
+
+
+def _raise_if_missing_table(exc: BaseException) -> None:
+    if _is_undefined_table_error(exc):
+        try:
+            db.session.rollback()
+        except Exception:
+            pass
+        raise IdentityCodeTableMissingError(schema=_current_schema(), original=exc) from exc
+
+
+def _safe_rollback() -> None:
+    try:
+        db.session.rollback()
+    except Exception:
+        logger.debug("Falha ao fazer rollback da sessão após erro ID-Grid", exc_info=True)
 
 
 def _build_code_from_token5(token5: str) -> str:
@@ -34,9 +93,14 @@ def _generate_unique_code() -> str:
     for _ in range(_MAX_CODE_ATTEMPTS):
         token5 = f"{secrets.randbits(20):05X}"
         code = _build_code_from_token5(token5)
-        exists = (
-            AnswerSheetIdentityCode.query.filter_by(code=code).limit(1).first()
-        )
+        try:
+            exists = (
+                AnswerSheetIdentityCode.query.filter_by(code=code).limit(1).first()
+            )
+        except Exception as e:
+            _safe_rollback()
+            _raise_if_missing_table(e)
+            raise
         if not exists:
             return code
     raise RuntimeError("Não foi possível alocar code ID-Grid sem colisão")
@@ -47,7 +111,12 @@ def get_by_code(code: str) -> Optional[AnswerSheetIdentityCode]:
     decoded = decode_token(code)
     if not decoded:
         return None
-    return AnswerSheetIdentityCode.query.filter_by(code=decoded["raw"]).first()
+    try:
+        return AnswerSheetIdentityCode.query.filter_by(code=decoded["raw"]).first()
+    except Exception as e:
+        _safe_rollback()
+        _raise_if_missing_table(e)
+        raise
 
 
 def allocate_code(
@@ -73,45 +142,69 @@ def allocate_code(
         if not gid:
             raise ValueError("gabarito_id obrigatório para kind=1")
         tid = None
-        existing = AnswerSheetIdentityCode.query.filter_by(
-            student_id=sid, gabarito_id=gid
-        ).first()
     elif k == KIND_PHYSICAL:
         if not tid:
             raise ValueError("test_id obrigatório para kind=2")
         gid = None
-        existing = AnswerSheetIdentityCode.query.filter_by(
-            student_id=sid, test_id=tid
-        ).first()
     else:
         raise ValueError(f"kind inválido: {kind!r}")
+
+    try:
+        if k == KIND_GABARITO:
+            existing = AnswerSheetIdentityCode.query.filter_by(
+                student_id=sid, gabarito_id=gid
+            ).first()
+        else:
+            existing = AnswerSheetIdentityCode.query.filter_by(
+                student_id=sid, test_id=tid
+            ).first()
+    except Exception as e:
+        _safe_rollback()
+        _raise_if_missing_table(e)
+        logger.error(
+            "Falha no SELECT de answer_sheet_identity_codes (kind=%s student=%s…): %s: %s",
+            k,
+            sid[:8],
+            type(e).__name__,
+            e,
+            exc_info=True,
+        )
+        raise
 
     if existing:
         return existing.code
 
-    code = _generate_unique_code()
-    row = AnswerSheetIdentityCode(
-        id=str(uuid.uuid4()),
-        code=code,
-        kind=k,
-        student_id=sid,
-        gabarito_id=gid,
-        test_id=tid,
-    )
-    db.session.add(row)
     try:
+        code = _generate_unique_code()
+        row = AnswerSheetIdentityCode(
+            id=str(uuid.uuid4()),
+            code=code,
+            kind=k,
+            student_id=sid,
+            gabarito_id=gid,
+            test_id=tid,
+        )
+        db.session.add(row)
         db.session.commit()
-    except Exception:
-        db.session.rollback()
+    except IdentityCodeTableMissingError:
+        raise
+    except Exception as e:
+        _safe_rollback()
+        _raise_if_missing_table(e)
         # Corrida: outro worker pode ter inserido o par 1:1:1
-        if k == KIND_GABARITO:
-            again = AnswerSheetIdentityCode.query.filter_by(
-                student_id=sid, gabarito_id=gid
-            ).first()
-        else:
-            again = AnswerSheetIdentityCode.query.filter_by(
-                student_id=sid, test_id=tid
-            ).first()
+        try:
+            if k == KIND_GABARITO:
+                again = AnswerSheetIdentityCode.query.filter_by(
+                    student_id=sid, gabarito_id=gid
+                ).first()
+            else:
+                again = AnswerSheetIdentityCode.query.filter_by(
+                    student_id=sid, test_id=tid
+                ).first()
+        except Exception as lookup_err:
+            _safe_rollback()
+            _raise_if_missing_table(lookup_err)
+            raise
         if again:
             return again.code
         raise

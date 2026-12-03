@@ -16,6 +16,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 import qrcode
 
 from sqlalchemy import false as sa_false
+from sqlalchemy import text
 from sqlalchemy.orm.attributes import flag_modified
 
 from app import db
@@ -140,6 +141,218 @@ def hash_code(normalized: str) -> str:
 def registry_lookup_key(normalized: str) -> str:
     """Chave de índice public.mobile_offline_pack_registry (texto claro, 12 caracteres)."""
     return normalized
+
+
+def _schema_name_to_city_id(schema: str) -> Optional[str]:
+    """Inverso de city_id_to_schema_name: city_<uuid_com_underscores> -> UUID com hífens."""
+    if not schema or not schema.startswith("city_"):
+        return None
+    hex_only = schema[5:].replace("_", "")
+    if len(hex_only) != 32 or any(c not in "0123456789abcdefABCDEF" for c in hex_only):
+        return None
+    return (
+        f"{hex_only[:8]}-{hex_only[8:12]}-{hex_only[12:16]}-"
+        f"{hex_only[16:20]}-{hex_only[20:]}"
+    )
+
+
+def _safe_city_schema(schema: str) -> str:
+    if (
+        not schema
+        or not schema.startswith("city_")
+        or not schema.replace("_", "").isalnum()
+    ):
+        raise ValueError(f"schema inválido: {schema!r}")
+    return schema
+
+
+def resolve_redeem_city_hint(
+    *,
+    city_id_header: Optional[str] = None,
+    city_slug_header: Optional[str] = None,
+) -> Optional[str]:
+    """
+    Resolve public.city.id a partir dos headers do resgate.
+    Ignora X-City-ID que não exista em public.city (ex.: id do catálogo mobile).
+    Preferência: slug, depois city_id.
+    """
+    from app.utils.tenant_middleware import resolve_city_from_id, resolve_city_from_slug
+
+    slug = (city_slug_header or "").strip().lower()
+    if slug:
+        city = resolve_city_from_slug(slug)
+        if city:
+            return str(city.id)
+
+    raw_id = (city_id_header or "").strip()
+    if raw_id:
+        city = resolve_city_from_id(raw_id)
+        if city:
+            return str(city.id)
+    return None
+
+
+def ensure_registry_row(
+    city_id: str, pack_id: Any, normalized: str
+) -> MobileOfflinePackRegistry:
+    """
+    Garante linha em public.mobile_offline_pack_registry com chave em texto claro.
+    Insere via SQL explícito em public e relê; aborta se a linha não ficar legível.
+    """
+    key = registry_lookup_key(normalized)
+    existing = MobileOfflinePackRegistry.query.filter_by(code_hash=key).first()
+    if existing:
+        if str(existing.pack_id) != str(pack_id) or str(existing.city_id) != str(city_id):
+            raise RuntimeError(
+                "índice público do código conflita com outro pacote; gere um novo código"
+            )
+        return existing
+
+    db.session.execute(
+        text(
+            """
+            INSERT INTO public.mobile_offline_pack_registry (code_hash, city_id, pack_id)
+            VALUES (:code_hash, :city_id, CAST(:pack_id AS uuid))
+            ON CONFLICT (code_hash) DO NOTHING
+            """
+        ),
+        {
+            "code_hash": key,
+            "city_id": str(city_id),
+            "pack_id": str(pack_id),
+        },
+    )
+    db.session.flush()
+
+    reg = MobileOfflinePackRegistry.query.filter_by(code_hash=key).first()
+    if not reg:
+        raise RuntimeError(
+            "falha ao registar índice público do código; o pacote não ficaria resgatável no app"
+        )
+    if str(reg.pack_id) != str(pack_id) or str(reg.city_id) != str(city_id):
+        raise RuntimeError(
+            "índice público do código conflita com outro pacote; gere um novo código"
+        )
+    return reg
+
+
+def _list_city_schemas_with_offline_pack_table(
+    *, city_id: Optional[str] = None
+) -> List[str]:
+    from app.utils.tenant_middleware import city_id_to_schema_name
+
+    if city_id:
+        schema = _safe_city_schema(city_id_to_schema_name(str(city_id)))
+        exists = db.session.execute(
+            text(
+                """
+                SELECT 1 FROM information_schema.tables
+                WHERE table_schema = :schema
+                  AND table_name = 'mobile_offline_pack_code'
+                """
+            ),
+            {"schema": schema},
+        ).scalar()
+        return [schema] if exists else []
+
+    rows = db.session.execute(
+        text(
+            """
+            SELECT table_schema
+            FROM information_schema.tables
+            WHERE table_name = 'mobile_offline_pack_code'
+              AND table_schema LIKE 'city\\_%' ESCAPE '\\'
+            ORDER BY table_schema
+            """
+        )
+    ).fetchall()
+    out: List[str] = []
+    for (schema,) in rows:
+        try:
+            out.append(_safe_city_schema(str(schema)))
+        except ValueError:
+            continue
+    return out
+
+
+def _find_pack_id_in_schema(schema: str, normalized: str) -> Optional[str]:
+    schema = _safe_city_schema(schema)
+    key = registry_lookup_key(normalized)
+    legacy = hash_code(normalized)
+    formatted = format_code(normalized)
+    row = db.session.execute(
+        text(
+            f"""
+            SELECT id::text
+            FROM "{schema}".mobile_offline_pack_code
+            WHERE code_hash = :key
+               OR code_hash = :legacy
+               OR activation_code = :formatted
+            LIMIT 2
+            """
+        ),
+        {"key": key, "legacy": legacy, "formatted": formatted},
+    ).fetchall()
+    if not row:
+        return None
+    if len(row) > 1:
+        logger.warning(
+            "vários pacotes com o mesmo código em %s; ignorando schema na recuperação",
+            schema,
+        )
+        return None
+    return str(row[0][0])
+
+
+def _find_packs_in_city_schemas(
+    normalized: str, *, city_id: Optional[str] = None
+) -> List[Tuple[str, str]]:
+    """Retorna lista de (city_id, pack_id) encontrados nos schemas municipais."""
+    hits: List[Tuple[str, str]] = []
+    for schema in _list_city_schemas_with_offline_pack_table(city_id=city_id):
+        pack_id = _find_pack_id_in_schema(schema, normalized)
+        if not pack_id:
+            continue
+        resolved_city = str(city_id) if city_id else _schema_name_to_city_id(schema)
+        if not resolved_city:
+            logger.warning(
+                "não foi possível derivar city_id do schema %s na recuperação do índice",
+                schema,
+            )
+            continue
+        hits.append((resolved_city, pack_id))
+        if city_id:
+            break
+        if len(hits) > 1:
+            break
+    return hits
+
+
+def recover_registry_for_normalized(
+    normalized: str, city_id: Optional[str] = None
+) -> Optional[MobileOfflinePackRegistry]:
+    """
+    Se o índice público não tem o código, procura o pacote no schema da cidade
+    (code_hash texto/legado ou activation_code formatado) e grava a linha que falta.
+    Com vários municípios hit, devolve None (não escolhe ao acaso).
+    """
+    existing = find_registry_by_normalized(normalized)
+    if existing:
+        return existing
+
+    hits = _find_packs_in_city_schemas(normalized, city_id=city_id)
+    if not hits:
+        return None
+    if len(hits) > 1:
+        logger.warning(
+            "código %s encontrado em %s municípios; recusando recuperação ambígua",
+            registry_lookup_key(normalized),
+            len(hits),
+        )
+        return None
+
+    hit_city_id, pack_id = hits[0]
+    return ensure_registry_row(hit_city_id, pack_id, normalized)
 
 
 def bind_tenant_context_for_redeem(city_id: str) -> None:
@@ -771,13 +984,7 @@ def register_offline_pack(
     )
     db.session.add(row)
     db.session.flush()
-    db.session.add(
-        MobileOfflinePackRegistry(
-            code_hash=lookup_key,
-            city_id=city_id,
-            pack_id=row.id,
-        )
-    )
+    ensure_registry_row(city_id, row.id, plain)
     return formatted, row
 
 

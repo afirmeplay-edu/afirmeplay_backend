@@ -253,6 +253,41 @@ def carregar(
         avaliados = 0
         faltantes = 0
 
+    # Indicadores: só resultados com proficiência válida.
+    # Grupo (2+ provas): mescla multidisciplinar; GERAL só com completos (Regra B).
+    # Participação: se houver censo, mantém os números do censo; senão usa completos.
+    valid_results = [
+        r for r in results if getattr(r, "proficiency", None) is not None
+    ]
+    results_for_indicators = valid_results
+    is_grupo = len(ids) > 1
+    used_censo = censo is not None and status_aplicacao == "aplicada"
+    if is_grupo and valid_results and status_aplicacao == "aplicada":
+        from app.services.evaluation_group_service import (
+            build_virtual_multidisciplinary_results,
+        )
+
+        infos = _tests_info_das_provas(ids)
+        if infos:
+            results_for_indicators = build_virtual_multidisciplinary_results(
+                valid_results,
+                infos,
+                course_name or "Anos Iniciais",
+                only_complete=True,
+            )
+            merged_ids = [
+                str(getattr(r, "student_id", ""))
+                for r in results_for_indicators
+                if getattr(r, "student_id", None) is not None
+            ]
+            if not used_censo:
+                avaliados_ids = merged_ids
+                avaliados = len(avaliados_ids)
+                faltantes = max(0, matriculados - avaliados)
+            else:
+                # Universo de IDs avaliados no GERAL = completos; totais vêm do censo.
+                avaliados_ids = merged_ids or avaliados_ids
+
     universo = ResultadoEscopoUniverso(
         matriculados=matriculados,
         alunos_elegiveis=matriculados,
@@ -267,13 +302,9 @@ def carregar(
         status_aplicacao=status_aplicacao,
     )
 
-    # Indicadores: só resultados com proficiência válida.
-    valid_results = [
-        r for r in results if getattr(r, "proficiency", None) is not None
-    ]
-    if valid_results and status_aplicacao == "aplicada":
+    if results_for_indicators and status_aplicacao == "aplicada":
         nota, prof = hierarchical_mean_grade_and_proficiency(
-            valid_results,
+            results_for_indicators,
             nivel,
             course_name=course_name,
             subject_name="GERAL",
@@ -309,12 +340,13 @@ def carregar(
         "gerado_em": datetime.utcnow().isoformat() + "Z",
         "course_name": course_name,
         "has_matematica": has_matematica,
+        "grupo": is_grupo,
     }
 
     return ResultadoEscopoPayload(
         contexto=contexto,
         universo=universo,
-        resultados=valid_results,
+        resultados=list(results_for_indicators or []),
         indicadores=indicadores,
         participacao=participacao,
         hierarquia={},

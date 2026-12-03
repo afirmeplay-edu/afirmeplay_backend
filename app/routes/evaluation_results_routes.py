@@ -4,32 +4,19 @@ Rotas especializadas para resultados de avaliações
 Endpoints para análise de dados, estatísticas e relatórios
 
 ==============================================================
-RELATÓRIOS QUE USAM ESTE ARQUIVO:
-  - Análise das Avaliações  (frontend: AnaliseAvaliacoes / analise-avaliacoes)
-  - Relatório Escolar       (frontend: RelatorioEscolar)
+RELATÓRIOS NO FRONT × ROTAS DESTE ARQUIVO:
+  - Resultados (front: Resultados / evaluation-results)
+      GET /evaluation-results/avaliacoes
+        → tabela, ranking, estatísticas; query alunos=todos|regular|regular_adap|adap
+      GET /evaluation-results/opcoes-filtros
+      GET /evaluation-results/niveis-proficiencia
+  - Relatório Escolar e outros podem reutilizar /avaliacoes.
+  - Análise das Avaliações NÃO fica aqui → /reports/dados-json em report_analysis/routes.py
 
-ROTAS USADAS PELOS RELATÓRIOS:
-  GET /evaluation-results/avaliacoes
-    → retorna tabela detalhada com alunos por disciplina (tabela_detalhada)
-    → chamada por getEvaluationsList() no frontend
-    → query opcional periodo=YYYY-MM (ClassTest.application); ignorado com report_entity_type=answer_sheet
-  GET /evaluation-results/opcoes-filtros
-    → retorna opções hierárquicas dos dropdowns de filtro
-      (Estado → Município → Avaliação → Escola → Série → Turma)
-    → chamada pelo FilterComponentAnalise no frontend
-  GET /evaluation-results/niveis-proficiencia
-    → relatório de níveis (KPIs, distribuição, alunos, por turma, habilidades)
-    → cartão-resposta espelhado em GET /answer-sheets/niveis-proficiencia
-
-ARQUIVOS RELACIONADOS AO SISTEMA DE RELATÓRIOS:
-  app/report_analysis/routes.py       → rotas Flask (/reports/dados-json, /reports/status)
-  app/report_analysis/tasks.py        → tasks Celery de geração assíncrona
-  app/report_analysis/services.py     → ReportAggregateService (cache no banco)
-  app/report_analysis/calculations.py → re-exporta funções de cálculo
-  app/report_analysis/debounce.py     → debounce Redis
-  app/report_analysis/celery_app.py   → configuração do Celery
-  app/routes/report_routes.py         → funções de cálculo + _determinar_escopo_por_role
-  app/routes/evaluation_results_routes.py ← este arquivo (dados tabulares + filtros)
+ARQUIVOS RELACIONADOS:
+  app/report_analysis/routes.py → Análise das Avaliações (/reports/dados-json)
+  app/routes/evaluation_results_routes.py ← este arquivo (Resultados)
+  docs/ARQUITETURA_RESULTADOS_RELATORIOS.md
 ==============================================================
 """
 
@@ -1271,17 +1258,9 @@ def listar_avaliacoes():
                 nivel_granularidade,
                 matriculados=estatisticas_consolidadas.get("total_alunos"),
             )
-            # Alinha media_*_geral à média dos cards só quando o escopo é uma prova
-            # (ou grupo virtual). Em multi-test_id sem group_id, por_disciplina
-            # ainda reflete só o 1º teste e não deve sobrescrever o GERAL.
-            uniq_tests = {
-                str(getattr(ct, "test_id", "") or "")
-                for ct in (todas_avaliacoes_escopo or [])
-                if getattr(ct, "test_id", None)
-            }
-            if (isinstance(scope_info, dict) and scope_info.get("grupo")) or len(uniq_tests) <= 1:
-                _aplicar_media_geral_das_disciplinas_grupo(estatisticas_consolidadas, scope_info)
-        
+            # GERAL NÃO herda média das notas dos cards (Regra B / ResultadoEscopo).
+            # por_disciplina permanece só para apresentação.
+
         # Calcular estatísticas por disciplina
         etapa_resultados_perf("resultados_por_disciplina")
         resultados_por_disciplina = _calcular_estatisticas_por_disciplina(todas_avaliacoes_escopo, scope_info, nivel_granularidade)
@@ -1385,6 +1364,7 @@ def listar_avaliacoes():
                 "serie": serie,
                 "turma": turma,
                 "avaliacao": avaliacao,
+                "alunos": alunos_filtro if alunos_param_present else None,
                 "periodo": _formatar_periodo_br(periodo_raw_clean),
                 "periodo_iso": periodo_raw_clean,
             },
@@ -9302,22 +9282,8 @@ def _calcular_estatisticas_consolidadas_por_escopo(class_tests: list, scope_info
 
         # Calcular estatísticas consolidadas (agregação hierárquica conforme granularidade)
         if scope_info.get("grupo") and scope_info.get("grupo_tests_info"):
-            # GERAL do grupo = média dos cards de disciplina (universos por prova).
-            virtual_disciplinas = build_virtual_multidisciplinary_results(
-                resultados_escopo,
-                scope_info["grupo_tests_info"],
-                course_name_grupo,
-                only_complete=False,
-            )
-            stats_disc = subject_statistics_from_virtual_results(
-                virtual_disciplinas,
-                scope_info["grupo_tests_info"],
-                course_name_grupo,
-            )
-            medias_cards = _media_geral_from_subject_statistics(stats_disc)
-            if medias_cards:
-                media_nota, media_proficiencia = medias_cards
-            elif resultados_por_aluno_unico:
+            # GERAL do grupo = Regra B nos completos (não média das notas dos cards).
+            if resultados_por_aluno_unico:
                 media_nota, media_proficiencia = hierarchical_mean_grade_and_proficiency(
                     resultados_por_aluno_unico,
                     granularidade_to_hierarchical_target(nivel_granularidade),
@@ -9510,8 +9476,8 @@ def _calcular_estatisticas_consolidadas_por_escopo(class_tests: list, scope_info
                 },
                 payload_escopo,
             )
-            # Piloto: sempre usa a fachada no card (exceto grupo multidisciplinar virtual).
-            if (use_resultado_escopo() or True) and not scope_info.get("grupo"):
+            # Fachada no card (inclui grupo multidisciplinar via merge no ResultadoEscopo).
+            if use_resultado_escopo() or True:
                 media_nota = float(payload_escopo.indicadores.nota or 0.0)
                 media_proficiencia = float(
                     payload_escopo.indicadores.proficiencia_media or 0.0
@@ -9528,6 +9494,9 @@ def _calcular_estatisticas_consolidadas_por_escopo(class_tests: list, scope_info
                     payload_escopo.participacao.percentual or percentual_comparecimento
                 )
                 nivel_from_escopo = payload_escopo.indicadores.classificacao
+                if scope_info.get("grupo"):
+                    alunos_completos = alunos_participantes
+                    alunos_parciais = 0
         except Exception:
             logging.warning(
                 "ResultadoEscopo falhou no card /avaliacoes; mantendo cálculo legado",
@@ -10765,24 +10734,13 @@ def _calcular_estatisticas_grupo(class_tests_grupo, evaluation, aggregation_leve
                 course_name,
                 only_complete=True,
             )
-            resultados_por_disciplina = build_virtual_multidisciplinary_results(
-                resultados,
-                tests_info,
-                course_name,
-                only_complete=False,
-            )
             alunos_participantes = len(resultados_completos)
             alunos_pendentes = total_alunos - alunos_participantes
             alunos_ausentes = alunos_pendentes
             resultados_media = resultados_completos
 
-            stats = subject_statistics_from_virtual_results(
-                resultados_por_disciplina, tests_info, course_name
-            )
-            medias_cards = _media_geral_from_subject_statistics(stats)
-            if medias_cards:
-                media_nota, media_proficiencia = medias_cards
-            elif resultados_completos:
+            # GERAL da linha = Regra B nos completos (não média das notas dos cards).
+            if resultados_completos:
                 media_nota, media_proficiencia = hierarchical_mean_grade_and_proficiency(
                     resultados_completos,
                     aggregation_level,
@@ -11107,7 +11065,7 @@ def _anexar_cards_e_media_geral(
     scope_info: Optional[Dict],
     nivel_granularidade: str,
 ) -> None:
-    """Monta por_disciplina e alinha media_*_geral à média dos cards.
+    """Monta por_disciplina; GERAL permanece o já calculado (Regra B).
 
     Prova isolada e grupo na análise de IA usam o mesmo passo do GET /avaliacoes.
     """
@@ -11119,30 +11077,18 @@ def _anexar_cards_e_media_geral(
         nivel_granularidade,
         matriculados=estatisticas.get("total_alunos"),
     )
-    _aplicar_media_geral_das_disciplinas_grupo(estatisticas, scope_info)
 
 
 def _aplicar_media_geral_das_disciplinas_grupo(
     estatisticas: Optional[Dict[str, Any]],
     scope_info: Optional[Dict] = None,
 ) -> None:
-    """Sobrescreve media_*_geral com a média dos cards em por_disciplina.
-
-    Prova isolada e grupo usam a mesma conta. Sem por_disciplina, o valor já
-    calculado permanece. ``scope_info`` segue na assinatura para os chamadores.
-    """
-    del scope_info
-    if not isinstance(estatisticas, dict):
-        return
-    medias = _media_geral_media_das_disciplinas(estatisticas.get("por_disciplina"))
-    if not medias:
-        return
-    estatisticas["media_nota_geral"] = medias[0]
-    estatisticas["media_proficiencia_geral"] = format_decimal_two_places(medias[1])
+    """DEPRECATED: não sobrescreve mais o GERAL (Regra B). Mantida por compatibilidade de testes legados."""
+    del estatisticas, scope_info
 
 
 def _media_geral_from_subject_statistics(statistics: Optional[Dict[str, Any]]) -> Optional[Tuple[float, float]]:
-    """Mesma regra a partir do dict retornado por subject_statistics_from_virtual_results."""
+    """DEPRECATED: média das notas dos cards. Preferir Regra B / ResultadoEscopo."""
     subjects = (statistics or {}).get("subjects") or {}
     if not subjects:
         return None

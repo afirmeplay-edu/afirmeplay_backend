@@ -722,10 +722,15 @@ def evaluations_stats():
         from sqlalchemy import and_
         current_month = datetime.now().month
         current_year = datetime.now().year
+        month_start = datetime(current_year, current_month, 1)
+        if current_month < 12:
+            next_month_start = datetime(current_year, current_month + 1, 1)
+        else:
+            next_month_start = datetime(current_year + 1, 1, 1)
         this_month_evaluations = test_query.filter(
             and_(
-                Test.created_at >= datetime(current_year, current_month, 1),
-                Test.created_at < datetime(current_year, current_month + 1, 1) if current_month < 12 else datetime(current_year + 1, 1, 1)
+                Test.created_at >= month_start,
+                Test.created_at < next_month_start,
             )
         ).count()
 

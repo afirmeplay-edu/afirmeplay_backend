@@ -274,20 +274,57 @@ class PhysicalTestFormService:
             )
             
             print(f"[SERVICE] _save_physical_forms_to_db retornou: {len(saved_forms)} formulários salvos")
+
+            generated_count = len(saved_forms)
+            total_students = len(students)
+            if total_students > 0 and generated_count == 0:
+                first_cause = None
+                if isinstance(generated_files, list) and generated_files:
+                    first_cause = generated_files[0].get('error')
+                error_msg = (
+                    f"Nenhum formulário gerado para {total_students} aluno(s). "
+                    f"{first_cause or 'Verifique os logs do worker (overlay OMR / ID-Grid).'}"
+                )
+                logging.error(
+                    "[SERVICE] Geração física falhou com 0 PDFs (test_id=%s, alunos=%s): %s",
+                    test_id,
+                    total_students,
+                    error_msg,
+                )
+                return {
+                    'success': False,
+                    'error': error_msg,
+                    'message': error_msg,
+                    'generated_forms': 0,
+                    'test_title': test.title,
+                    'total_questions': len(questions),
+                    'total_students': total_students,
+                    'forms': [],
+                    'generated_files': generated_files or [],
+                }
             
             return {
                 'success': True,
                 'message': f'Formulários gerados com sucesso',
-                'generated_forms': len(saved_forms),
+                'generated_forms': generated_count,
                 'test_title': test.title,
                 'total_questions': len(questions),
-                'total_students': len(students),
+                'total_students': total_students,
                 'forms': saved_forms,
                 'generated_files': generated_files  # Retornar arquivos gerados para criar ZIP
             }
             
         except Exception as e:
-            logging.error(f"Erro ao gerar formulários físicos: {str(e)}")
+            try:
+                db.session.rollback()
+            except Exception:
+                pass
+            logging.error(
+                "Erro ao gerar formulários físicos (%s): %s",
+                type(e).__name__,
+                e,
+                exc_info=True,
+            )
             return {
                 'success': False,
                 'error': f'Erro interno: {str(e)}',
@@ -665,7 +702,17 @@ class PhysicalTestFormService:
             forms = PhysicalTestForm.query.filter_by(test_id=test_id).all()
             return [form.to_dict() for form in forms]
         except Exception as e:
-            logging.error(f"Erro ao buscar formulários físicos: {str(e)}")
+            try:
+                db.session.rollback()
+            except Exception:
+                pass
+            logging.error(
+                "Erro ao buscar formulários físicos (test_id=%s, %s): %s",
+                test_id,
+                type(e).__name__,
+                e,
+                exc_info=True,
+            )
             return []
 
     def get_physical_form_by_student(self, test_id: str, student_id: str) -> Optional[Dict]:

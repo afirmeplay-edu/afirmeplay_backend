@@ -1449,5 +1449,21 @@ class AnswerSheetGenerator:
             return buffer.read()
 
         except Exception as e:
-            logging.error(f"Erro ao gerar overlay PDF do aluno: {str(e)}", exc_info=True)
+            from app.services.cartao_resposta.identity_code_service import (
+                IdentityCodeTableMissingError,
+            )
+            try:
+                from app import db as _db
+                _db.session.rollback()
+            except Exception:
+                pass
+            logging.error(
+                "Erro ao gerar overlay PDF do aluno %s (%s): %s",
+                student.get("id", "N/A") if isinstance(student, dict) else "N/A",
+                type(e).__name__,
+                e,
+                exc_info=True,
+            )
+            if isinstance(e, IdentityCodeTableMissingError):
+                raise
             return None

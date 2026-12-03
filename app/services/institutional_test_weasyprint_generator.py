@@ -1010,11 +1010,36 @@ class InstitutionalTestWeasyPrintGenerator:
                     gc.collect()
 
             except Exception as e:
-                logger.error(f"[ARCH4-A] Erro aluno {student.get('id', 'N/A')}: {str(e)}", exc_info=True)
+                from app.services.cartao_resposta.identity_code_service import (
+                    IdentityCodeTableMissingError,
+                )
+                try:
+                    from app import db as _db
+                    _db.session.rollback()
+                except Exception:
+                    pass
+
+                err_msg = str(e)
+                err_type = type(e).__name__
+                is_missing_table = isinstance(e, IdentityCodeTableMissingError)
+                is_aborted_tx = (
+                    "InFailedSqlTransaction" in err_type
+                    or "current transaction is aborted" in err_msg.lower()
+                )
+                is_fatal = is_missing_table or is_aborted_tx or (
+                    "answer_sheet_identity_codes" in err_msg
+                )
+                logger.error(
+                    "[ARCH4-A] Erro aluno %s (%s): %s",
+                    student.get('id', 'N/A'),
+                    err_type,
+                    err_msg,
+                    exc_info=True,
+                )
                 if job_id:
                     try:
                         from app.services.progress_store import update_item_error
-                        update_item_error(job_id, index_0, str(e), extra={
+                        update_item_error(job_id, index_0, err_msg, extra={
                             'student_id': str(student.get('id', '')),
                             'student_name': student.get('name', student.get('nome', '')),
                             'class_id': str(student.get('class_id', '')) if student.get('class_id') else None,
@@ -1023,6 +1048,31 @@ class InstitutionalTestWeasyPrintGenerator:
                         })
                     except Exception:
                         pass
+                if is_missing_table:
+                    remaining = total_students - idx
+                    logger.error(
+                        "[ARCH4-A] Interrompendo lote: tabela ID-Grid ausente. "
+                        "Aluno=%s. Restantes sem tentativa=%s. %s",
+                        student.get('id', 'N/A'),
+                        remaining,
+                        err_msg,
+                    )
+                    raise
+                if is_fatal:
+                    remaining = total_students - idx
+                    logger.error(
+                        "[ARCH4-A] Interrompendo lote após erro fatal no aluno %s "
+                        "(%s). Alunos restantes sem tentativa: %s. Causa: %s",
+                        student.get('id', 'N/A'),
+                        err_type,
+                        remaining,
+                        err_msg,
+                    )
+                    if not generated_files:
+                        raise RuntimeError(
+                            f"Geração física interrompida sem PDFs ({err_type}): {err_msg}"
+                        ) from e
+                    break
                 continue
 
         logger.info(f"[ARCH4-A] Concluído: {len(generated_files)}/{total_students} PDFs")
@@ -1934,8 +1984,26 @@ class InstitutionalTestWeasyPrintGenerator:
             buffer.seek(0)
             return buffer.read()
         except Exception as e:
-            logging.error(f"Erro ao gerar overlay PDF do aluno {student.get('id', 'N/A')}: {str(e)}", exc_info=True)
-            return None
+            from app.services.cartao_resposta.identity_code_service import (
+                IdentityCodeTableMissingError,
+            )
+            try:
+                from app import db as _db
+                _db.session.rollback()
+            except Exception:
+                pass
+            logging.error(
+                "Erro ao gerar overlay PDF do aluno %s (%s): %s",
+                student.get('id', 'N/A'),
+                type(e).__name__,
+                e,
+                exc_info=True,
+            )
+            if isinstance(e, IdentityCodeTableMissingError):
+                raise
+            raise RuntimeError(
+                f"Falha ao gerar overlay OMR ({type(e).__name__}): {e}"
+            ) from e
 
     def _map_existing_form_coordinates(self, questions_data: List[Dict]) -> Dict:
         """

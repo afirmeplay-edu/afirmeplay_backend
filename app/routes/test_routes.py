@@ -630,23 +630,46 @@ def listar_avaliacoes():
         # Parâmetros de ordenação
         sort_by = request.args.get('sort', 'created_at')
         order = request.args.get('order', 'desc')
-        
+        order_desc = order.lower() != 'asc'
+
+        # Contagem de provas físicas geradas (para ordenação e resposta)
+        from app.models.physicalTestForm import PhysicalTestForm
+        physical_forms_count_subq = (
+            db.session.query(
+                PhysicalTestForm.test_id.label('test_id'),
+                db.func.count(PhysicalTestForm.id).label('forms_count'),
+            )
+            .group_by(PhysicalTestForm.test_id)
+            .subquery()
+        )
+
         # Aplicar ordenação
         if sort_by == 'created_at':
-            if order.lower() == 'desc':
-                query = query.order_by(Test.created_at.desc())
-            else:
-                query = query.order_by(Test.created_at.asc())
+            query = query.order_by(
+                Test.created_at.desc() if order_desc else Test.created_at.asc()
+            )
         elif sort_by == 'title':
-            if order.lower() == 'desc':
-                query = query.order_by(Test.title.desc())
-            else:
-                query = query.order_by(Test.title.asc())
+            query = query.order_by(
+                Test.title.desc() if order_desc else Test.title.asc()
+            )
         elif sort_by == 'status':
-            if order.lower() == 'desc':
-                query = query.order_by(Test.status.desc())
-            else:
-                query = query.order_by(Test.status.asc())
+            query = query.order_by(
+                Test.status.desc() if order_desc else Test.status.asc()
+            )
+        elif sort_by == 'updated_at':
+            query = query.order_by(
+                Test.updated_at.desc() if order_desc else Test.updated_at.asc()
+            )
+        elif sort_by == 'physical_forms_count':
+            query = query.outerjoin(
+                physical_forms_count_subq,
+                Test.id == physical_forms_count_subq.c.test_id,
+            )
+            count_col = db.func.coalesce(physical_forms_count_subq.c.forms_count, 0)
+            query = query.order_by(
+                count_col.desc() if order_desc else count_col.asc(),
+                Test.created_at.desc(),
+            )
         else:
             # Padrão: ordenar por data de criação descendente
             query = query.order_by(Test.created_at.desc())
@@ -660,9 +683,31 @@ def listar_avaliacoes():
         
         avaliacoes = paginated_query.items
 
+        # Contagem de formulários físicos da página (sem N+1)
+        page_ids = [a.id for a in avaliacoes]
+        forms_count_map = {}
+        if page_ids:
+            rows = (
+                db.session.query(
+                    PhysicalTestForm.test_id,
+                    db.func.count(PhysicalTestForm.id),
+                )
+                .filter(PhysicalTestForm.test_id.in_(page_ids))
+                .group_by(PhysicalTestForm.test_id)
+                .all()
+            )
+            forms_count_map = {str(tid): int(cnt or 0) for tid, cnt in rows}
+
+        formatted = []
+        for a in avaliacoes:
+            item = format_test_response(a, questions=[])
+            if isinstance(item, dict):
+                item['physical_forms_count'] = forms_count_map.get(str(a.id), 0)
+            formatted.append(item)
+
         # Listagem leve: não carregar questões (questions=[] evita N+1 e carga pesada)
         response_data = {
-            "data": [format_test_response(a, questions=[]) for a in avaliacoes],
+            "data": formatted,
             "pagination": {
                 "page": page,
                 "per_page": per_page,

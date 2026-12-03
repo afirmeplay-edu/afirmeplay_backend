@@ -235,7 +235,9 @@ def get_inse_avaliacao_report(form_id):
     - escola: ID da escola
     - serie: ID da série (UUID)
     - turma: ID da turma (UUID)
-    - avaliacao: ID da avaliação (test_id) — obrigatório
+    - avaliacao: ID da avaliação (test_id) ou "all" (última prova do aluno) — obrigatório
+    - periodo_inicio / periodo_fim: YYYY-MM opcional — filtra só aplicação das avaliações
+      (o questionário não é filtrado por data de resposta)
     - raca_cor: valor exato de q5 (ex.: Branca, Preta, Parda, Indígena)
     - raca_cor_grupo: grupo racial (Branca, PretaParda, Outras, NaoDeclarada, NaoInformada)
     - page: Página da lista de alunos (default: 1)
@@ -257,6 +259,8 @@ def get_inse_avaliacao_report(form_id):
         limit = int(request.args.get('limit', 50))
         raca_cor = request.args.get('raca_cor')
         raca_cor_grupo = request.args.get('raca_cor_grupo')
+        periodo_inicio = request.args.get('periodo_inicio') or request.args.get('periodoInicio')
+        periodo_fim = request.args.get('periodo_fim') or request.args.get('periodoFim')
 
         result = InseAvaliacaoService.gerar_relatorio(
             form_id=form_id,
@@ -266,6 +270,8 @@ def get_inse_avaliacao_report(form_id):
             limit=limit,
             raca_cor=raca_cor,
             raca_cor_grupo=raca_cor_grupo,
+            periodo_inicio=periodo_inicio,
+            periodo_fim=periodo_fim,
         )
         return jsonify(result), 200
     except ValueError as e:

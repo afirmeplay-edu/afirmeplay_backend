@@ -861,6 +861,8 @@ def obter_opcoes_filtros_inse_saeb():
                         municipio, user, permissao
                     )
 
+                avaliacao_especifica = bool(avaliacao) and str(avaliacao).strip().lower() != "all"
+
                 if formulario or avaliacao:
                     escolas_form = (
                         _obter_escolas_por_formulario_municipio(
@@ -873,23 +875,33 @@ def obter_opcoes_filtros_inse_saeb():
                         _obter_escolas_por_avaliacao_inse_saeb(
                             avaliacao, municipio, user, permissao
                         )
-                        if avaliacao
+                        if avaliacao_especifica
                         else []
                     )
-                    if formulario and avaliacao and escolas_form and escolas_avaliacao:
+                    if formulario and avaliacao_especifica and escolas_form and escolas_avaliacao:
                         ids_av = {e["id"] for e in escolas_avaliacao}
                         response["escolas"] = [e for e in escolas_form if e["id"] in ids_av]
+                    elif formulario:
+                        # avaliacao=all (ou sem avaliação): escolas do formulário
+                        response["escolas"] = escolas_form
                     else:
-                        response["escolas"] = escolas_avaliacao if avaliacao else escolas_form
+                        response["escolas"] = escolas_avaliacao
 
-                if avaliacao and escola:
-                    response["series"] = _obter_series_por_escola_avaliacao_inse_saeb(
-                        avaliacao, escola, municipio, user, permissao
-                    )
-                    if serie:
-                        response["turmas"] = _obter_turmas_por_serie_avaliacao_inse_saeb(
-                            avaliacao, escola, serie, municipio, user, permissao
+                if escola and (formulario or avaliacao):
+                    if avaliacao_especifica:
+                        response["series"] = _obter_series_por_escola_avaliacao_inse_saeb(
+                            avaliacao, escola, municipio, user, permissao
                         )
+                        if serie:
+                            response["turmas"] = _obter_turmas_por_serie_avaliacao_inse_saeb(
+                                avaliacao, escola, serie, municipio, user, permissao
+                            )
+                    else:
+                        response["series"] = _obter_series_por_escola(escola, user, permissao)
+                        if serie:
+                            response["turmas"] = _obter_turmas_por_serie(
+                                serie, escola, user, permissao
+                            )
 
         return jsonify(response), 200
 

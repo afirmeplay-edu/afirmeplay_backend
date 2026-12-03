@@ -7,6 +7,13 @@ Contém a lógica de negócio para gerar relatórios de índices e perfis.
 from app import db
 from app.socioeconomic_forms.models import Form, FormResponse, FormQuestion, FormRecipient
 from app.models import User, Student, School, Grade, Class, City
+from app.socioeconomic_forms.services.unique_response_scope import (
+    answer_equals,
+    extract_index_answer,
+    form_has_answer_key,
+    matches_index_rule,
+    normalize_option_text,
+)
 from sqlalchemy.exc import SQLAlchemyError
 from collections import defaultdict
 import logging
@@ -14,10 +21,66 @@ from datetime import datetime
 
 logger = logging.getLogger(__name__)
 
+# Mapeamento SAEB 2025 (templates aluno-jovem e aluno-velho — mesmos IDs).
+# Legado (formsData.ts antigo) só entra se o FORMULÁRIO/TEMPLATE não tiver a chave SAEB.
+INDEX_QUESTION_MAP = {
+    'aluno-jovem': {
+        'historicoReprovacao': {'key': 'q18', 'legacy_keys': ('q19',), 'positive_if_not': 'Não'},
+        'semAcessoInternet': {'key': 'q14b', 'legacy_keys': ('q13b',), 'equals': 'Não'},
+        'baixoEngajamentoFamiliar': {'key': 'q11b', 'legacy_keys': ('q10',), 'equals': 'Nunca'},
+    },
+    'aluno-velho': {
+        'historicoReprovacao': {'key': 'q18', 'legacy_keys': ('q19',), 'positive_if_not': 'Não'},
+        'semAcessoInternet': {'key': 'q14b', 'legacy_keys': ('q13b',), 'equals': 'Não'},
+        'baixoEngajamentoFamiliar': {'key': 'q11b', 'legacy_keys': ('q10',), 'equals': 'Nunca'},
+    },
+}
+
 
 class ResultsService:
     """Serviço para cálculo de resultados de formulários socioeconômicos"""
+
+    @staticmethod
+    def form_display_title(form):
+        """Título exibido na UI: custom_title se houver, senão title."""
+        custom = (getattr(form, 'custom_title', None) or '').strip()
+        return custom or (form.title if form else '')
+
+    @staticmethod
+    def _index_map_for_form_type(form_type):
+        return INDEX_QUESTION_MAP.get(form_type) or INDEX_QUESTION_MAP['aluno-jovem']
+
+    @staticmethod
+    def collect_form_answer_keys(form):
+        """IDs de pergunta/subpergunta presentes no formulário (template aplicado)."""
+        keys = set()
+        for question in (getattr(form, 'questions', None) or []):
+            qid = getattr(question, 'question_id', None)
+            if qid:
+                keys.add(str(qid))
+            for sub in (getattr(question, 'sub_questions', None) or []):
+                if isinstance(sub, dict) and sub.get('id'):
+                    keys.add(str(sub['id']))
+        return keys
+
+    @staticmethod
+    def build_form_answer_keys_by_id(forms):
+        """Mapa form_id -> set de answer keys do template."""
+        out = {}
+        for form in forms or []:
+            out[str(form.id)] = ResultsService.collect_form_answer_keys(form)
+        return out
+
+    @staticmethod
+    def _extract_index_answer(responses_data, mapping, use_legacy=False):
+        """Delegado puro: fallback legado só por formulário/template (use_legacy)."""
+        return extract_index_answer(responses_data, mapping, use_legacy=use_legacy)
+
+    @staticmethod
+    def _matches_index_rule(answer, mapping):
+        return matches_index_rule(answer, mapping)
     
+
     @staticmethod
     def calculate_general_indices(form_id, filters=None, page=1, limit=20):
         """
@@ -46,19 +109,20 @@ class ResultsService:
             if total_respostas == 0:
                 return ResultsService._empty_indices_response(form, filters)
             
-            # Calcular cada índice
-            indices = {
-                'distorcaoIdadeSerie': ResultsService._calculate_distorcao_idade_serie(results, page, limit),
-                'historicoReprovacao': ResultsService._calculate_historico_reprovacao(results, page, limit),
-                'semAcessoInternet': ResultsService._calculate_sem_acesso_internet(results, page, limit),
-                'baixoEngajamentoFamiliar': ResultsService._calculate_baixo_engajamento(results, page, limit)
-            }
+            indices = ResultsService.build_indices_from_results(
+                results,
+                page=page,
+                limit=limit,
+                form_type=form.form_type,
+                form_answer_keys_by_id=ResultsService.build_form_answer_keys_by_id([form]),
+            )
             
             # Preparar resposta
             return {
                 'formId': form.id,
-                'formTitle': form.title,
+                'formTitle': ResultsService.form_display_title(form),
                 'totalRespostas': total_respostas,
+                'totalAlunos': total_respostas,
                 'filtros': ResultsService._format_filters_info(filters, results),
                 'indices': indices,
                 'geradoEm': datetime.utcnow().isoformat()
@@ -67,6 +131,40 @@ class ResultsService:
         except SQLAlchemyError as e:
             logger.error(f"Erro ao calcular índices: {str(e)}")
             raise
+
+    @staticmethod
+    def build_indices_from_results(
+        results,
+        page=1,
+        limit=20,
+        form_type='aluno-jovem',
+        form_answer_keys_by_id=None,
+    ):
+        """Calcula os 4 índices a partir de linhas já materializadas (uso agregado)."""
+        return {
+            'distorcaoIdadeSerie': ResultsService._calculate_distorcao_idade_serie(results, page, limit),
+            'historicoReprovacao': ResultsService._calculate_historico_reprovacao(
+                results,
+                page,
+                limit,
+                form_type=form_type,
+                form_answer_keys_by_id=form_answer_keys_by_id,
+            ),
+            'semAcessoInternet': ResultsService._calculate_sem_acesso_internet(
+                results,
+                page,
+                limit,
+                form_type=form_type,
+                form_answer_keys_by_id=form_answer_keys_by_id,
+            ),
+            'baixoEngajamentoFamiliar': ResultsService._calculate_baixo_engajamento(
+                results,
+                page,
+                limit,
+                form_type=form_type,
+                form_answer_keys_by_id=form_answer_keys_by_id,
+            ),
+        }
     
     @staticmethod
     def calculate_profiles_report(form_id, filters=None):
@@ -129,8 +227,9 @@ class ResultsService:
             
             return {
                 'formId': form.id,
-                'formTitle': form.title,
+                'formTitle': ResultsService.form_display_title(form),
                 'totalRespostas': total_respostas,
+                'totalAlunos': total_respostas,
                 'filtros': ResultsService._format_filters_info(filters, results),
                 'perfis': perfis,
                 'geradoEm': datetime.utcnow().isoformat()
@@ -195,8 +294,9 @@ class ResultsService:
             
             return {
                 'formId': form.id,
-                'formTitle': form.title,
+                'formTitle': ResultsService.form_display_title(form),
                 'totalRespostas': total_respostas,
+                'totalAlunos': total_respostas,
                 'filtros': ResultsService._format_filters_info(filters, results),
                 'questoes': questoes,
                 'geradoEm': datetime.utcnow().isoformat()
@@ -205,6 +305,56 @@ class ResultsService:
         except SQLAlchemyError as e:
             logger.error(f"Erro ao calcular relatório de respostas: {str(e)}")
             raise
+
+    @staticmethod
+    def list_alunos_for_answer_option(
+        form_id, filters=None, answer_key=None, opcao=None, page=1, limit=20
+    ):
+        """Lista paginada de alunos que responderam `opcao` na chave `answer_key`."""
+        form = Form.query.get(form_id)
+        if not form:
+            raise ValueError("Formulário não encontrado")
+        if not answer_key:
+            raise ValueError("answerKey é obrigatório")
+
+        results = ResultsService._build_base_query(form_id, filters).all()
+        alunos_list = []
+        target = normalize_option_text(opcao)
+        for response, user, student, school, grade, class_, city in results:
+            responses_data = response.responses or {}
+            answer = responses_data.get(answer_key)
+            if answer is None or answer == '':
+                continue
+            if target and not answer_equals(answer, opcao):
+                continue
+            alunos_list.append({
+                'response': response,
+                'user': user,
+                'student': student,
+                'school': school,
+                'grade': grade,
+                'class_': class_,
+                'resposta': answer,
+            })
+
+        total = len(alunos_list)
+        start = (page - 1) * limit
+        end = start + limit
+        return {
+            'formId': form.id,
+            'formTitle': ResultsService.form_display_title(form),
+            'answerKey': answer_key,
+            'opcao': opcao,
+            'alunos': {
+                'data': [ResultsService._format_aluno_info(a) for a in alunos_list[start:end]],
+                'pagination': {
+                    'page': page,
+                    'limit': limit,
+                    'total': total,
+                    'totalPages': (total + limit - 1) // limit if limit > 0 else 0,
+                },
+            },
+        }
     
     @staticmethod
     def _build_question_response_block(results, total_respostas, question, answer_key, page, limit):
@@ -406,39 +556,60 @@ class ResultsService:
         }
     
     @staticmethod
-    def _calculate_historico_reprovacao(results, page, limit):
-        """Calcula índice de reprovação (Q19 != 'Não')"""
-        alunos_reprovacao = []
-        
+    def _calculate_index_by_mapping(
+        results,
+        page,
+        limit,
+        form_type,
+        index_key,
+        form_answer_keys_by_id=None,
+    ):
+        """
+        Calcula um índice SAEB 2025.
+        Denominador: todos os alunos/respostas do escopo (len(results)), igual nos 3 cards.
+        Numerador: só quem tem resposta não vazia na chave aplicável e casa com a regra.
+        Fallback legado: apenas se o formulário NÃO tiver a chave primária no template.
+        """
+        mapping = ResultsService._index_map_for_form_type(form_type)[index_key]
+        primary_key = mapping['key']
+        keys_by_form = form_answer_keys_by_id or {}
+        # Sem mapa de perguntas: assume template SAEB (sem fallback por resposta vazia).
+        default_use_legacy = False
+        alunos = []
         for response, user, student, school, grade, class_, city in results:
             responses_data = response.responses or {}
-            resposta_q19 = responses_data.get('q19')
-            
-            # Incluir se respondeu algo diferente de "Não"
-            if resposta_q19 and resposta_q19.lower() != 'não':
-                alunos_reprovacao.append({
+            form_id = str(getattr(response, 'form_id', '') or '')
+            if form_id and form_id in keys_by_form:
+                use_legacy = not form_has_answer_key(keys_by_form[form_id], primary_key)
+            elif keys_by_form:
+                # Form sem catálogo explícito no mapa agregado: sem legacy.
+                use_legacy = False
+            else:
+                use_legacy = default_use_legacy
+            answer = ResultsService._extract_index_answer(
+                responses_data, mapping, use_legacy=use_legacy
+            )
+            if ResultsService._matches_index_rule(answer, mapping):
+                alunos.append({
                     'response': response,
                     'user': user,
                     'student': student,
                     'school': school,
                     'grade': grade,
                     'class_': class_,
-                    'resposta': resposta_q19
+                    'resposta': answer,
                 })
-        
-        total = len(alunos_reprovacao)
+
+        total = len(alunos)
         porcentagem = (total / len(results) * 100) if len(results) > 0 else 0
-        
-        # Paginar alunos
         start = (page - 1) * limit
         end = start + limit
-        alunos_paginated = alunos_reprovacao[start:end]
-        
         return {
             'total': total,
             'porcentagem': round(porcentagem, 2),
+            'answerKey': mapping.get('key'),
             'alunos': {
-                'data': [ResultsService._format_aluno_info(a) for a in alunos_paginated],
+                'data': [ResultsService._format_aluno_info(a) for a in alunos[start:end]],
                 'pagination': {
                     'page': page,
                     'limit': limit,
@@ -447,92 +618,48 @@ class ResultsService:
                 }
             }
         }
+
+    @staticmethod
+    def _calculate_historico_reprovacao(
+        results, page, limit, form_type='aluno-jovem', form_answer_keys_by_id=None
+    ):
+        """Histórico de reprovação: q18 != 'Não' (templates SAEB 2025)."""
+        return ResultsService._calculate_index_by_mapping(
+            results,
+            page,
+            limit,
+            form_type,
+            'historicoReprovacao',
+            form_answer_keys_by_id=form_answer_keys_by_id,
+        )
     
     @staticmethod
-    def _calculate_sem_acesso_internet(results, page, limit):
-        """Calcula índice de sem acesso à internet (Q13b == 'não')"""
-        alunos_sem_internet = []
-        
-        for response, user, student, school, grade, class_, city in results:
-            responses_data = response.responses or {}
-            resposta_q13b = responses_data.get('q13b')
-            
-            # Incluir se respondeu "não" para Wi-Fi
-            if resposta_q13b and resposta_q13b.lower() == 'não':
-                alunos_sem_internet.append({
-                    'response': response,
-                    'user': user,
-                    'student': student,
-                    'school': school,
-                    'grade': grade,
-                    'class_': class_,
-                    'resposta': resposta_q13b
-                })
-        
-        total = len(alunos_sem_internet)
-        porcentagem = (total / len(results) * 100) if len(results) > 0 else 0
-        
-        # Paginar alunos
-        start = (page - 1) * limit
-        end = start + limit
-        alunos_paginated = alunos_sem_internet[start:end]
-        
-        return {
-            'total': total,
-            'porcentagem': round(porcentagem, 2),
-            'alunos': {
-                'data': [ResultsService._format_aluno_info(a) for a in alunos_paginated],
-                'pagination': {
-                    'page': page,
-                    'limit': limit,
-                    'total': total,
-                    'totalPages': (total + limit - 1) // limit if limit > 0 else 0
-                }
-            }
-        }
+    def _calculate_sem_acesso_internet(
+        results, page, limit, form_type='aluno-jovem', form_answer_keys_by_id=None
+    ):
+        """Sem acesso à internet: q14b == 'Não' (Rede Wi-Fi)."""
+        return ResultsService._calculate_index_by_mapping(
+            results,
+            page,
+            limit,
+            form_type,
+            'semAcessoInternet',
+            form_answer_keys_by_id=form_answer_keys_by_id,
+        )
     
     @staticmethod
-    def _calculate_baixo_engajamento(results, page, limit):
-        """Calcula índice de baixo engajamento familiar (Q10 == 'Nunca')"""
-        alunos_baixo_engajamento = []
-        
-        for response, user, student, school, grade, class_, city in results:
-            responses_data = response.responses or {}
-            resposta_q10 = responses_data.get('q10')
-            
-            # Incluir se respondeu "Nunca"
-            if resposta_q10 == 'Nunca':
-                alunos_baixo_engajamento.append({
-                    'response': response,
-                    'user': user,
-                    'student': student,
-                    'school': school,
-                    'grade': grade,
-                    'class_': class_,
-                    'resposta': resposta_q10
-                })
-        
-        total = len(alunos_baixo_engajamento)
-        porcentagem = (total / len(results) * 100) if len(results) > 0 else 0
-        
-        # Paginar alunos
-        start = (page - 1) * limit
-        end = start + limit
-        alunos_paginated = alunos_baixo_engajamento[start:end]
-        
-        return {
-            'total': total,
-            'porcentagem': round(porcentagem, 2),
-            'alunos': {
-                'data': [ResultsService._format_aluno_info(a) for a in alunos_paginated],
-                'pagination': {
-                    'page': page,
-                    'limit': limit,
-                    'total': total,
-                    'totalPages': (total + limit - 1) // limit if limit > 0 else 0
-                }
-            }
-        }
+    def _calculate_baixo_engajamento(
+        results, page, limit, form_type='aluno-jovem', form_answer_keys_by_id=None
+    ):
+        """Baixo engajamento familiar: q11b == 'Nunca' (conversar sobre a escola)."""
+        return ResultsService._calculate_index_by_mapping(
+            results,
+            page,
+            limit,
+            form_type,
+            'baixoEngajamentoFamiliar',
+            form_answer_keys_by_id=form_answer_keys_by_id,
+        )
     
     @staticmethod
     def _format_aluno_info(aluno_data):
@@ -650,14 +777,28 @@ class ResultsService:
 
             serie_ids = normalize_id_list(filters['serie'])
             filter_info['serie'] = serie_ids if len(serie_ids) != 1 else (serie_ids[0] if serie_ids else None)
-            filter_info['serieName'] = grade.name if grade else None
+            if len(serie_ids) == 1:
+                filter_info['serieName'] = grade.name if grade else None
+            elif serie_ids:
+                grades = Grade.query.filter(Grade.id.in_(serie_ids)).all()
+                by_id = {str(g.id): g.name for g in grades}
+                nomes = [by_id.get(sid) for sid in serie_ids]
+                filter_info['serieNomes'] = nomes
+                filter_info['serieName'] = ', '.join([n for n in nomes if n]) or None
         
         if filters.get('turma'):
             from app.socioeconomic_forms.services.filter_utils import normalize_id_list
 
             turma_ids = normalize_id_list(filters['turma'])
             filter_info['turma'] = turma_ids if len(turma_ids) != 1 else (turma_ids[0] if turma_ids else None)
-            filter_info['turmaName'] = class_.name if class_ else None
+            if len(turma_ids) == 1:
+                filter_info['turmaName'] = class_.name if class_ else None
+            elif turma_ids:
+                turmas = Class.query.filter(Class.id.in_(turma_ids)).all()
+                by_id = {str(t.id): t.name for t in turmas}
+                nomes = [by_id.get(tid) for tid in turma_ids]
+                filter_info['turmaNomes'] = nomes
+                filter_info['turmaName'] = ', '.join([n for n in nomes if n]) or None
         
         return filter_info
     

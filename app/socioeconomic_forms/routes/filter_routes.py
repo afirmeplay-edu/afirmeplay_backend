@@ -519,24 +519,39 @@ def _obter_formularios_por_municipio(estado: str, municipio_id: str, user: dict,
     Retorna formulários aplicados no município (com respostas no escopo).
     Usado na tela de resultados para preencher o filtro "Formulário".
 
-    Args:
-        estado: Estado (ex: "SP")
-        municipio_id: ID do município
-        user: Usuário logado
-        permissao: Retorno de get_user_permission_scope
-
-    Returns:
-        Lista no formato [{"id": "...", "titulo": "...", "name": "...", "formType": "..."}]
+    Campos adicionais (Etapa 1, backward-compatible):
+    gradeNames, schoolsCount, responsesCompleted, createdAt, seriesSort.
     """
     try:
+        from app.socioeconomic_forms.models import FormResponse
+        from app.models import Grade
+
         filters = {'state': estado, 'municipio': municipio_id}
         forms = AggregatedResultsService._find_forms_for_scope(filters)
+
+        all_grade_ids = set()
+        for form in forms:
+            for gid in (form.selected_grades or []):
+                all_grade_ids.add(str(gid))
+        grade_name_by_id = {}
+        if all_grade_ids:
+            for g in Grade.query.filter(Grade.id.in_(list(all_grade_ids))).all():
+                grade_name_by_id[str(g.id)] = g.name
+
         result = []
         for form in forms:
             custom_name = (form.custom_title or '').strip() or form.title
+            grade_ids = [str(g) for g in (form.selected_grades or [])]
+            grade_names = [grade_name_by_id.get(gid, gid) for gid in grade_ids]
+            schools_count = len(form.selected_schools or [])
+            responses_completed = FormResponse.query.filter_by(
+                form_id=form.id, status='completed'
+            ).count()
+            created_at = form.created_at.isoformat() if form.created_at else None
             result.append({
                 'id': str(form.id),
                 'titulo': form.title,
+                'title': form.title,
                 'customName': custom_name,
                 'custom_name': custom_name,
                 'name': custom_name,
@@ -544,7 +559,23 @@ def _obter_formularios_por_municipio(estado: str, municipio_id: str, user: dict,
                 'formType': form.form_type or '',
                 'selectedGrades': form.selected_grades or [],
                 'selectedClasses': form.selected_classes or [],
+                'gradeNames': grade_names,
+                'grade_names': grade_names,
+                'schoolsCount': schools_count,
+                'schools_count': schools_count,
+                'responsesCompleted': responses_completed,
+                'responses_completed': responses_completed,
+                'createdAt': created_at,
+                'created_at': created_at,
             })
+
+        # Com respostas primeiro; depois por série (nome)
+        def _sort_key(item):
+            grades = item.get('gradeNames') or []
+            series_sort = ', '.join(grades) if grades else 'zzz'
+            return (-int(item.get('responsesCompleted') or 0), series_sort.lower(), (item.get('customName') or '').lower())
+
+        result.sort(key=_sort_key)
         return result
     except Exception as e:
         logging.error("Erro ao obter formulários por município: %s", str(e))

@@ -377,6 +377,45 @@ def get_respostas_report(form_id):
         return jsonify({"error": "Erro ao processar solicitação", "details": str(e)}), 500
 
 
+@bp.route('/<form_id>/results/respostas/alunos', methods=['GET'])
+@jwt_required()
+@role_required("admin", "tecadm", "diretor", "coordenador")
+def get_respostas_alunos(form_id):
+    """
+    Lista paginada de alunos que responderam uma opção em uma pergunta.
+    Query: answerKey, opcao, page, limit + state/municipio/escola/serie/turma.
+    """
+    try:
+        from app.socioeconomic_forms.services.results_service import ResultsService
+
+        filters = {
+            'state': request.args.get('state'),
+            'municipio': request.args.get('municipio'),
+            'escola': request.args.get('escola'),
+            'serie': request.args.get('serie'),
+            'turma': request.args.get('turma'),
+        }
+        filters = {k: v for k, v in filters.items() if v}
+        answer_key = request.args.get('answerKey') or request.args.get('answer_key')
+        opcao = request.args.get('opcao')
+        page = int(request.args.get('page', 1))
+        limit = int(request.args.get('limit', 20))
+        result = ResultsService.list_alunos_for_answer_option(
+            form_id,
+            filters=filters,
+            answer_key=answer_key,
+            opcao=opcao,
+            page=page,
+            limit=limit,
+        )
+        return jsonify(result), 200
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    except Exception as e:
+        logger.error(f"Erro ao listar alunos da opção: {str(e)}", exc_info=True)
+        return jsonify({"error": "Erro ao processar solicitação", "details": str(e)}), 500
+
+
 @bp.route('/<form_id>/results/pneerq', methods=['GET'])
 @jwt_required()
 @role_required("admin", "tecadm", "diretor", "coordenador")

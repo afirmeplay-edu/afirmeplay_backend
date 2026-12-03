@@ -283,3 +283,67 @@ def get_aggregated_pneerq():
     except Exception as e:
         logger.error("Erro ao obter PNEERQ agregado: %s", str(e))
         return jsonify({'error': 'Erro ao gerar relatório agregado', 'details': str(e)}), 500
+
+
+def _filters_from_request():
+    filters = {}
+    if request.args.get('state'):
+        filters['state'] = request.args.get('state')
+    if request.args.get('municipio'):
+        filters['municipio'] = request.args.get('municipio')
+    if request.args.get('escola'):
+        filters['escola'] = request.args.get('escola')
+    if request.args.get('serie'):
+        filters['serie'] = request.args.get('serie')
+    if request.args.get('turma'):
+        filters['turma'] = request.args.get('turma')
+    return filters
+
+
+@bp.route('/results/respostas', methods=['GET'])
+@jwt_required()
+def get_aggregated_respostas():
+    """
+    GET /forms/aggregated/results/respostas
+
+    Relatório de respostas por pergunta no modo Todos (agregado),
+    com contagem por aluno único (resposta completed mais recente).
+    """
+    try:
+        filters = _filters_from_request()
+        page = int(request.args.get('page', 1))
+        limit = int(request.args.get('limit', 20))
+        logger.info("[AGGREGATED RESPOSTAS] Filtros: %s", filters)
+        result = AggregatedResultsService.get_aggregated_respostas(filters, page, limit)
+        return jsonify(result), 200
+    except ValueError as e:
+        return jsonify({'error': 'Parâmetros inválidos', 'details': str(e)}), 400
+    except Exception as e:
+        logger.error("Erro ao obter respostas agregadas: %s", str(e), exc_info=True)
+        return jsonify({'error': 'Erro ao gerar relatório agregado', 'details': str(e)}), 500
+
+
+@bp.route('/results/respostas/alunos', methods=['GET'])
+@jwt_required()
+def get_aggregated_respostas_alunos():
+    """
+    GET /forms/aggregated/results/respostas/alunos
+
+    Lista paginada de alunos (únicos) que responderam uma opção específica.
+    Query: answerKey, opcao, page, limit + filtros territoriais.
+    """
+    try:
+        filters = _filters_from_request()
+        answer_key = request.args.get('answerKey') or request.args.get('answer_key')
+        opcao = request.args.get('opcao')
+        page = int(request.args.get('page', 1))
+        limit = int(request.args.get('limit', 20))
+        result = AggregatedResultsService.list_aggregated_alunos_for_option(
+            filters, answer_key=answer_key, opcao=opcao, page=page, limit=limit
+        )
+        return jsonify(result), 200
+    except ValueError as e:
+        return jsonify({'error': str(e)}), 400
+    except Exception as e:
+        logger.error("Erro ao listar alunos agregados: %s", str(e), exc_info=True)
+        return jsonify({'error': 'Erro ao listar alunos', 'details': str(e)}), 500

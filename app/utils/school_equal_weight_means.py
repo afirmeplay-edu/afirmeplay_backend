@@ -336,6 +336,66 @@ def aggregated_grade_from_proficiency(
     )
 
 
+def media_entre_avaliacoes(
+    pontos: Sequence[Tuple[float, str, Optional[bool]]],
+) -> Optional[Dict[str, Any]]:
+    """
+    Média GERAL entre avaliações comparadas, com peso igual por avaliação.
+
+    ``pontos``: uma tupla ``(proficiência_agregada, course_name, has_matematica)`` por
+    avaliação, já agregada pela Regra B no escopo do relatório.
+
+    Proficiência = média simples das proficiências. Nota = ``calculate_grade`` sobre essa
+    média (nunca média das notas). Com cursos diferentes não há base/divisor único:
+    nota e classificação ficam ``None``.
+    """
+    from app.services.evaluation_calculator import EvaluationCalculator
+    from app.utils.decimal_helpers import round_to_two_decimals
+
+    validos = [p for p in (pontos or []) if p and p[0] is not None]
+    if not validos:
+        return None
+
+    proficiencia = sum(float(p[0]) for p in validos) / len(validos)
+    cursos = {str(p[1] or "") for p in validos}
+    cursos_diferentes = len(cursos) > 1
+
+    flags = [p[2] for p in validos]
+    if any(f is True for f in flags):
+        has_matematica: Optional[bool] = True
+    elif all(f is False for f in flags):
+        has_matematica = False
+    else:
+        has_matematica = None
+
+    nota = None
+    classificacao = None
+    if not cursos_diferentes:
+        course_name = validos[0][1]
+        nota = round_to_two_decimals(
+            aggregated_grade_from_proficiency(
+                proficiencia,
+                course_name,
+                subject_name="GERAL",
+                has_matematica=has_matematica,
+            )
+        )
+        classificacao = EvaluationCalculator.determine_classification(
+            round_to_two_decimals(proficiencia),
+            course_name,
+            "GERAL",
+            has_matematica=has_matematica,
+        )
+
+    return {
+        "proficiencia": round_to_two_decimals(proficiencia),
+        "nota": nota,
+        "classificacao": classificacao,
+        "total_avaliacoes": len(validos),
+        "cursos_diferentes": cursos_diferentes,
+    }
+
+
 def _result_has_subject_breakdown(result: Any) -> bool:
     from app.services.cartao_resposta.proficiency_by_subject import is_subject_entry_absent
 

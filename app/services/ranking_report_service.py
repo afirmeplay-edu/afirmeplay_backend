@@ -2971,6 +2971,7 @@ class RankingReportService:
         if censo is None and not parear:
             return None
 
+        notas_por_prova = list(notas or [])
         # Pacote multi (ex.: LP+MAT): uma linha GERAL por aluno (média igual-peso).
         if len(evaluation_ids) > 1 and notas:
             try:
@@ -2986,6 +2987,8 @@ class RankingReportService:
         return {
             "students": students,
             "notas": notas,
+            "notas_por_prova": notas_por_prova,
+            "alunos_filtro": alunos_filtro,
             "censo": censo,
             "parear": parear,
             "evaluation_id": evaluation_ids[0],
@@ -3108,12 +3111,20 @@ class RankingReportService:
 
     @classmethod
     def _alunos_do_pacote(cls, pacote, anteriores=None) -> List[Dict[str, Any]]:
+        from app.services.resultado_escopo import ranking_alunos_de_validos
+
         alunos = {str(student.id): student for student in pacote.get("students") or []}
         conhecidos = {
             str(item.get("student_id") or ""): item for item in (anteriores or [])
         }
+        ordenadas = ranking_alunos_de_validos(
+            pacote.get("evaluation_ids") or [pacote.get("evaluation_id")],
+            pacote.get("students") or [],
+            pacote.get("notas_por_prova") or [],
+            alunos=pacote.get("alunos_filtro") or "todos",
+        )
         linhas = []
-        for nota in pacote.get("notas") or []:
+        for nota in ordenadas:
             student_id = str(getattr(nota, "student_id", "") or "")
             student = alunos.get(student_id)
             anterior = conhecidos.get(student_id) or {}
@@ -3129,17 +3140,12 @@ class RankingReportService:
                     "average_score": float(getattr(nota, "grade", 0) or 0),
                     "average_proficiency": float(getattr(nota, "proficiency", 0) or 0),
                     "classification": getattr(nota, "classification", None),
-                    "completed_evaluations": anterior.get("completed_evaluations") or 1,
+                    "completed_evaluations": len(getattr(nota, "test_ids_realizados", None) or [])
+                    or anterior.get("completed_evaluations")
+                    or 1,
                     "medalha": anterior.get("medalha"),
                 }
             )
-        linhas.sort(
-            key=lambda item: (
-                -float(item.get("average_score") or 0),
-                -float(item.get("average_proficiency") or 0),
-                str(item.get("name") or ""),
-            )
-        )
         for index, item in enumerate(linhas, start=1):
             item["position"] = index
         return linhas

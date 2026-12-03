@@ -232,6 +232,13 @@ class AnswerSheetComparisonService:
                 "comparisons": comparisons,
                 "total_comparisons": len(comparisons),
                 "participation": participation_data,
+                "media_geral": EvaluationComparisonService._media_geral(
+                    comparisons,
+                    [
+                        AnswerSheetComparisonService._course_meta_for_gabarito(gab)
+                        for gab in ordered_gabaritos
+                    ],
+                ),
             }
         except Exception as exc:
             logger.error(
@@ -1077,6 +1084,7 @@ class AnswerSheetComparisonService:
                     grade_id_by_str[gid] = grade_obj.name if grade_obj and grade_obj.name else gid
 
         classes_list.sort(key=lambda item: (item.get("name") or "").lower())
+        EvaluationComparisonService._anexar_professores(classes_list)
 
         grade_names = sorted({name for name in grade_id_by_str.values() if name})
         grade_ids = sorted(grade_id_by_str.keys())

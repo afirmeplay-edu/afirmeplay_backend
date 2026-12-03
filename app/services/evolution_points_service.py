@@ -243,7 +243,11 @@ def _grade_info_for_tests(tests: Sequence[Any]) -> Dict[str, Any]:
         for class_ref in info.get("classes") or []:
             class_id = str(class_ref.get("id") or "")
             if class_id and class_id not in classes:
-                classes[class_id] = {"id": class_id, "name": class_ref.get("name") or ""}
+                classes[class_id] = {
+                    "id": class_id,
+                    "name": class_ref.get("name") or "",
+                    "professores": class_ref.get("professores") or [],
+                }
         if grade_id is None and info.get("grade_id"):
             grade_id = info.get("grade_id")
             grade_name = info.get("grade_name")

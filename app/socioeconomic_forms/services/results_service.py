@@ -475,18 +475,17 @@ class ResultsService:
         return query
 
     @staticmethod
-    def count_recipients_in_scope(form_id: str, filters: dict = None) -> int:
+    def list_recipients_students_in_scope(form_id: str, filters: dict = None):
         """
-        Conta quantos destinatários do formulário (form_recipients) estão no escopo
-        definido pelos filtros (state, municipio, escola, serie, turma).
-        Usa User -> Student -> School -> City para aplicar os mesmos filtros de _build_base_query.
+        Destinatários do formulário (FormRecipient) no escopo territorial,
+        como Student (mesmos joins/filtros de _build_base_query).
         """
         from app.socioeconomic_forms.services.filter_utils import apply_id_filter
 
-        query = db.session.query(FormRecipient.id).join(
-            User, FormRecipient.user_id == User.id
+        query = db.session.query(Student).join(
+            User, Student.user_id == User.id
         ).join(
-            Student, User.id == Student.user_id
+            FormRecipient, FormRecipient.user_id == User.id
         ).join(
             School, Student.school_id == School.id
         ).join(
@@ -503,7 +502,24 @@ class ResultsService:
                 query = apply_id_filter(query, Student.grade_id, filters['serie'])
             if filters.get('turma'):
                 query = apply_id_filter(query, Student.class_id, filters['turma'])
-        return query.distinct().count()
+        return query.distinct().all()
+
+    @staticmethod
+    def count_recipients_in_scope(form_id: str, filters: dict = None, alunos=None) -> int:
+        """
+        Conta destinatários do formulário no escopo territorial.
+
+        ``alunos`` (todos|regular|regular_adap|adap): mesmo recorte de Resultados.
+        Se omitido, conta todos os recipients do escopo (legado).
+        """
+        students = ResultsService.list_recipients_students_in_scope(form_id, filters)
+        if alunos is None:
+            return len(students)
+        from app.services.alunos_resultado_filtro import (
+            filtrar_alunos_resultado,
+            parse_alunos_filtro,
+        )
+        return len(list(filtrar_alunos_resultado(students, parse_alunos_filtro(alunos))))
     
     @staticmethod
     def _calculate_distorcao_idade_serie(results, page, limit):

@@ -2,6 +2,10 @@
 """
 Serviço para o relatório INSE x Avaliação: cruza respostas do formulário socioeconômico
 com resultados da avaliação (proficiência por disciplina e média).
+
+Desempenho da avaliação vem de EvaluationResult + ResultadoEscopo (Regra B / ADAP),
+não recalcula a partir de StudentAnswer. Mantém avaliacao=all, período e mapeamento
+ADAP da seleção por aluno.
 """
 
 from app import db
@@ -15,15 +19,25 @@ from app.socioeconomic_forms.constants.inse_scoring import (
     NIVEIS_INSE_LABELS,
 )
 from app.models.test import Test
-from app.models.testQuestion import TestQuestion
-from app.models.question import Question
 from app.models.subject import Subject
-from app.models.studentAnswer import StudentAnswer
+from app.models.student import Student
+from app.models.evaluationResult import EvaluationResult
 from app.services.evaluation_calculator import EvaluationCalculator
-from app.services.evaluation_result_service import EvaluationResultService
+from app.services.alunos_resultado_filtro import (
+    ALUNOS_FILTROS,
+    filtrar_alunos_resultado,
+    parse_alunos_filtro,
+)
+from app.services.resultado_escopo import resultados_validos
+from app.services.contexto_avaliacao import resolve_contexto_avaliacao
+from app.utils.school_equal_weight_means import (
+    granularidade_to_hierarchical_target,
+    hierarchical_mean_grade_and_proficiency,
+)
 from collections import defaultdict
 import logging
-from typing import Dict, Any, List, Optional, Tuple
+from typing import Dict, Any, List, Optional, Tuple, Sequence
+from sqlalchemy.orm import joinedload
 import unicodedata
 
 logger = logging.getLogger(__name__)
@@ -131,18 +145,22 @@ def _empty_comparativos() -> Dict[str, Any]:
     }
 
 
-def _build_comparativos(metricas: List[Dict[str, Any]]) -> Dict[str, Any]:
+def _build_comparativos(
+    metricas: List[Dict[str, Any]],
+    *,
+    course_name: str = "Anos Iniciais",
+    has_matematica: Optional[bool] = None,
+) -> Dict[str, Any]:
     """
     Agrega médias de desempenho por raça/cor, por nível INSE e no cruzamento.
-    Cálculo exclusivo do backend — o frontend só exibe.
-    Alunos sem resultado de avaliação entram em `quantidade`, mas não na média.
+    Proficiência = média dos alunos com resultado; nota = calculate_grade(média)
+    (nunca média das notas). Alunos sem resultado entram só em `quantidade`.
     """
     by_raca: Dict[str, Dict[str, Any]] = defaultdict(
         lambda: {
             "quantidade": 0,
             "quantidade_com_resultado": 0,
             "soma_prof": 0.0,
-            "soma_nota": 0.0,
         }
     )
     by_inse: Dict[int, Dict[str, Any]] = {
@@ -150,7 +168,6 @@ def _build_comparativos(metricas: List[Dict[str, Any]]) -> Dict[str, Any]:
             "quantidade": 0,
             "quantidade_com_resultado": 0,
             "soma_prof": 0.0,
-            "soma_nota": 0.0,
         }
         for i in range(1, 9)
     }
@@ -159,7 +176,6 @@ def _build_comparativos(metricas: List[Dict[str, Any]]) -> Dict[str, Any]:
             "quantidade": 0,
             "quantidade_com_resultado": 0,
             "soma_prof": 0.0,
-            "soma_nota": 0.0,
         }
     )
 
@@ -167,15 +183,12 @@ def _build_comparativos(metricas: List[Dict[str, Any]]) -> Dict[str, Any]:
         raca = m.get("raca_cor") or "NaoInformada"
         inse_nivel = m.get("inse_nivel")
         media_prof = m.get("media_proficiencia")
-        media_nota = m.get("media_nota")
         tem_resultado = media_prof is not None
 
         by_raca[raca]["quantidade"] += 1
         if tem_resultado:
             by_raca[raca]["quantidade_com_resultado"] += 1
             by_raca[raca]["soma_prof"] += float(media_prof)
-            if media_nota is not None:
-                by_raca[raca]["soma_nota"] += float(media_nota)
 
         if inse_nivel is not None and 1 <= int(inse_nivel) <= 8:
             nivel = int(inse_nivel)
@@ -183,23 +196,26 @@ def _build_comparativos(metricas: List[Dict[str, Any]]) -> Dict[str, Any]:
             if tem_resultado:
                 by_inse[nivel]["quantidade_com_resultado"] += 1
                 by_inse[nivel]["soma_prof"] += float(media_prof)
-                if media_nota is not None:
-                    by_inse[nivel]["soma_nota"] += float(media_nota)
 
             cruz_key = (raca, nivel)
             by_cruz[cruz_key]["quantidade"] += 1
             if tem_resultado:
                 by_cruz[cruz_key]["quantidade_com_resultado"] += 1
                 by_cruz[cruz_key]["soma_prof"] += float(media_prof)
-                if media_nota is not None:
-                    by_cruz[cruz_key]["soma_nota"] += float(media_nota)
 
     def _medias(bucket: Dict[str, Any]) -> Tuple[Optional[float], Optional[float]]:
         n = bucket["quantidade_com_resultado"]
         if n <= 0:
             return None, None
         media_p = _format_decimal(bucket["soma_prof"] / n)
-        media_n = _format_decimal(bucket["soma_nota"] / n) if n else None
+        media_n = _format_decimal(
+            EvaluationCalculator.calculate_grade(
+                float(media_p),
+                course_name or "Anos Iniciais",
+                "GERAL",
+                has_matematica=has_matematica,
+            )
+        )
         return media_p, media_n
 
     comparativo_por_raca_cor = []
@@ -296,57 +312,20 @@ def _course_name_for_test(test: Test) -> str:
         return "Anos Iniciais"
 
 
-def _nivel_proficiencia_geral(proficiencia_media: float, course_name: str) -> Optional[str]:
-    """
-    Classificação geral do aluno a partir da média das proficiências (por disciplina).
-    Mesma lógica de evaluation_results_routes._calcular_dados_gerais_alunos.
-    """
-    if proficiencia_media is None:
-        return None
-    cn = (course_name or "").lower()
-    if "finais" in cn or "médio" in cn or "medio" in cn:
-        # Anos Finais / Ensino Médio
-        if proficiencia_media >= 340:
-            return "Avançado"
-        if proficiencia_media >= 290:
-            return "Adequado"
-        if proficiencia_media >= 212.50:
-            return "Básico"
-        return "Abaixo do Básico"
-    # Anos Iniciais / EJA / Infantil
-    if proficiencia_media >= 263:
-        return "Avançado"
-    if proficiencia_media >= 213:
-        return "Adequado"
-    if proficiencia_media >= 163:
-        return "Básico"
-    return "Abaixo do Básico"
+def _target_level_from_filters(filters: Optional[Dict[str, Any]]) -> str:
+    f = filters or {}
+    if f.get("turma"):
+        return granularidade_to_hierarchical_target("turma")
+    if f.get("serie"):
+        return granularidade_to_hierarchical_target("serie")
+    if f.get("escola"):
+        return granularidade_to_hierarchical_target("escola")
+    return granularidade_to_hierarchical_target("municipio")
 
 
-def _disciplinas_e_proficiencia_por_aluno(
-    avaliacao_id: str,
-    test: Test,
-    student_ids: List[str],
-) -> Tuple[
-    List[Dict[str, Any]],
-    Dict[str, Dict[str, Dict[str, Any]]],
-]:
-    """
-    Obtém disciplinas da avaliação (subjects_info ou subject_rel) e calcula
-    proficiência por (aluno, disciplina) a partir das respostas, igual a
-    evaluation_results_routes / EvaluationResultService.
-
-    Returns:
-        (disciplinas_info, resultado_por_aluno_por_disciplina)
-        disciplinas_info: [{"id": subject_id, "nome": "Matemática"}, ...]
-        resultado_por_aluno_por_disciplina: student_id -> subject_id -> {proficiency, grade, classification}
-    """
-    course_name = _course_name_for_test(test)
-    resultado_por_aluno = defaultdict(dict)  # student_id -> subject_id -> {}
-
-    # 1) Definir disciplinas: subjects_info ou fallback subject_rel
-    subject_ids = []
-    subjects_list = []  # Subject objects
+def _disciplinas_da_avaliacao(test: Test) -> List[Dict[str, Any]]:
+    subjects_list: List[Any] = []
+    subject_ids: List[str] = []
     if test.subjects_info and isinstance(test.subjects_info, list) and len(test.subjects_info) > 0:
         for item in test.subjects_info:
             if isinstance(item, dict) and "id" in item:
@@ -355,93 +334,136 @@ def _disciplinas_e_proficiencia_por_aluno(
                 subject_ids.append(str(item))
         if subject_ids:
             subjects_list = Subject.query.filter(Subject.id.in_(subject_ids)).all()
-            subject_ids = [str(s.id) for s in subjects_list]
     if not subjects_list and test.subject_rel:
         subjects_list = [test.subject_rel]
-        subject_ids = [str(test.subject_rel.id)]
+    return [{"id": str(s.id), "nome": s.name} for s in subjects_list]
 
-    if not subjects_list:
-        return [], dict(resultado_por_aluno)
 
-    # 2) Questões do teste agrupadas por disciplina
-    tq_list = TestQuestion.query.filter_by(test_id=avaliacao_id).order_by(TestQuestion.order).all()
-    question_ids = [tq.question_id for tq in tq_list]
-    questions = Question.query.filter(Question.id.in_(question_ids)).all() if question_ids else []
-    questions_by_id = {q.id: q for q in questions}
+def _carregar_desempenho_avaliacao(
+    avaliacao_id: str,
+    test: Test,
+    students: Sequence[Any],
+    *,
+    alunos: str = "todos",
+) -> Tuple[
+    List[Dict[str, Any]],
+    Dict[str, Dict[str, Any]],
+    List[Any],
+    str,
+    Optional[bool],
+]:
+    """
+    Desempenho via EvaluationResult + resultados_validos (pareamento ADAP).
 
-    questions_by_subject = defaultdict(list)
-    for tq in tq_list:
-        q = questions_by_id.get(tq.question_id)
-        if not q:
+    Returns:
+        disciplinas_info,
+        por_aluno: student_id -> {
+            disciplinas: {subject_id: {proficiency, grade, classification}},
+            geral: {proficiency, grade, classification},
+            result: EvaluationResult,
+        },
+        results_validos,
+        course_name,
+        has_matematica,
+    """
+    disciplinas_info = _disciplinas_da_avaliacao(test)
+    roster = list(filtrar_alunos_resultado(students or [], alunos or "todos"))
+    if not roster:
+        course_name, has_mat = resolve_contexto_avaliacao([avaliacao_id], results=[])
+        if not course_name:
+            course_name = _course_name_for_test(test)
+        return disciplinas_info, {}, [], course_name, has_mat
+
+    sid_list = [str(getattr(s, "id", "")) for s in roster if getattr(s, "id", None)]
+    raw_results = (
+        EvaluationResult.query.options(joinedload(EvaluationResult.student))
+        .filter(
+            EvaluationResult.test_id == str(avaliacao_id),
+            EvaluationResult.student_id.in_(sid_list),
+        )
+        .all()
+    )
+    validos = resultados_validos(
+        [avaliacao_id],
+        roster,
+        raw_results,
+        alunos=alunos or "todos",
+    )
+    course_name, has_mat = resolve_contexto_avaliacao([avaliacao_id], results=validos)
+    if not course_name:
+        course_name = _course_name_for_test(test)
+
+    por_aluno: Dict[str, Dict[str, Any]] = {}
+    disc_ids = [d["id"] for d in disciplinas_info]
+    for row in validos:
+        sid = str(getattr(row, "student_id", "") or "")
+        if not sid:
             continue
-        if subjects_list and len(subjects_list) == 1 and not getattr(q, "subject_id", None):
-            sid = str(subjects_list[0].id)
-            questions_by_subject[sid].append(q)
-        elif q.subject_id and str(q.subject_id) in subject_ids:
-            questions_by_subject[str(q.subject_id)].append(q)
-
-    # 3) Respostas de todos os alunos (uma query)
-    student_ids_norm = [str(s) for s in student_ids]
-    all_answers = []
-    if student_ids_norm:
-        all_answers = StudentAnswer.query.filter(
-            StudentAnswer.test_id == avaliacao_id,
-            StudentAnswer.student_id.in_(student_ids_norm),
-        ).all()
-    respostas_por_aluno = defaultdict(dict)  # student_id -> question_id -> StudentAnswer
-    for a in all_answers:
-        respostas_por_aluno[str(a.student_id)][a.question_id] = a
-
-    # 4) Por disciplina e por aluno: acertos, total respondidas, calcular proficiência
-    for subject in subjects_list:
-        sid = str(subject.id)
-        subject_questions = questions_by_subject.get(sid)
-        if not subject_questions:
-            continue
-        questions_with_answer = [q for q in subject_questions if getattr(q, "correct_answer", None)]
-        if not questions_with_answer:
-            continue
-        subject_question_ids = {q.id for q in questions_with_answer}
-        subject_name = subject.name
-
-        for student_id in student_ids_norm:
-            answers = respostas_por_aluno.get(student_id, {})
-            subject_answers = [(qid, answers[qid]) for qid in subject_question_ids if qid in answers]
-            total_respondidas = len(subject_answers)
-            if total_respondidas == 0:
-                continue
-            correct = 0
-            for qid, answer in subject_answers:
-                q = questions_by_id.get(qid)
-                if not q:
+        disc_map: Dict[str, Dict[str, Any]] = {}
+        raw_sr = getattr(row, "subject_results", None) or {}
+        if isinstance(raw_sr, dict):
+            for disc_id in disc_ids:
+                data = raw_sr.get(disc_id)
+                if not isinstance(data, dict) or data.get("proficiency") is None:
                     continue
-                if EvaluationResultService.is_multiple_choice_question(getattr(q, "question_type", None)):
-                    if EvaluationResultService.check_multiple_choice_answer(answer.answer, q.correct_answer, q.alternatives):
-                        correct += 1
-                elif q.correct_answer and str(getattr(answer, "answer", "") or "").strip().lower() == str(q.correct_answer).strip().lower():
-                    correct += 1
-            result = EvaluationCalculator.calculate_complete_evaluation(
-                correct_answers=correct,
-                total_questions=total_respondidas,
-                course_name=course_name,
-                subject_name=subject_name,
-            )
-            resultado_por_aluno[student_id][sid] = {
-                "proficiency": result["proficiency"],
-                "grade": result["grade"],
-                "classification": result["classification"],
-            }
+                try:
+                    disc_map[disc_id] = {
+                        "proficiency": float(data.get("proficiency")),
+                        "grade": float(data.get("grade") or 0),
+                        "classification": data.get("classification"),
+                    }
+                except (TypeError, ValueError):
+                    continue
+        if not disc_map and disc_ids and getattr(row, "proficiency", None) is not None:
+            try:
+                disc_map[disc_ids[0]] = {
+                    "proficiency": float(row.proficiency),
+                    "grade": float(getattr(row, "grade", 0) or 0),
+                    "classification": getattr(row, "classification", None),
+                }
+            except (TypeError, ValueError):
+                pass
 
-    disciplinas_info = [{"id": str(s.id), "nome": s.name} for s in subjects_list]
-    return disciplinas_info, dict(resultado_por_aluno)
+        geral_prof = getattr(row, "proficiency", None)
+        geral_grade = getattr(row, "grade", None)
+        geral_class = getattr(row, "classification", None)
+        try:
+            geral_prof_f = float(geral_prof) if geral_prof is not None else None
+        except (TypeError, ValueError):
+            geral_prof_f = None
+        try:
+            geral_grade_f = float(geral_grade) if geral_grade is not None else None
+        except (TypeError, ValueError):
+            geral_grade_f = None
+
+        por_aluno[sid] = {
+            "disciplinas": disc_map,
+            "geral": {
+                "proficiency": geral_prof_f,
+                "grade": geral_grade_f,
+                "classification": geral_class,
+            },
+            "result": row,
+        }
+
+    return disciplinas_info, por_aluno, list(validos), course_name, has_mat
 
 
 def _carregar_proficiencia_por_mapeamento(
     mapeamento: Dict[str, Optional[Dict[str, Any]]],
-) -> Tuple[List[Dict[str, Any]], Dict[str, Dict[str, Dict[str, Any]]], Dict[str, str]]:
+    students_by_id: Dict[str, Any],
+    *,
+    alunos: str = "todos",
+) -> Tuple[
+    List[Dict[str, Any]],
+    Dict[str, Dict[str, Any]],
+    Dict[str, str],
+    List[Any],
+    Optional[bool],
+]:
     """
-    Agrupa alunos por result_test_id e calcula proficiência.
-    Retorna (disciplinas_uniao, resultado_por_aluno, course_name_por_aluno).
+    Agrupa alunos por result_test_id e carrega EvaluationResult.
+    Retorna (disciplinas, desempenho_por_aluno, course_name_por_aluno, results_validos, has_mat).
     """
     by_test: Dict[str, List[str]] = defaultdict(list)
     for sid, info in mapeamento.items():
@@ -449,35 +471,48 @@ def _carregar_proficiencia_por_mapeamento(
             continue
         by_test[str(info["result_test_id"])].append(str(sid))
 
-    resultado_por_aluno: Dict[str, Dict[str, Dict[str, Any]]] = {}
+    desempenho_por_aluno: Dict[str, Dict[str, Any]] = {}
     course_name_por_aluno: Dict[str, str] = {}
     disciplinas_by_id: Dict[str, Dict[str, Any]] = {}
+    results_all: List[Any] = []
+    has_mat_flags: List[Optional[bool]] = []
 
     for test_id, sids in by_test.items():
         test = Test.query.get(test_id)
         if not test:
             continue
-        course_name = _course_name_for_test(test)
-        disciplinas_info, resultado = _disciplinas_e_proficiencia_por_aluno(test_id, test, sids)
+        students = [students_by_id[s] for s in sids if s in students_by_id]
+        disciplinas_info, por_aluno, validos, course_name, has_mat = _carregar_desempenho_avaliacao(
+            test_id, test, students, alunos=alunos
+        )
+        has_mat_flags.append(has_mat)
         for d in disciplinas_info:
             disciplinas_by_id[str(d["id"])] = d
         for sid in sids:
             course_name_por_aluno[sid] = course_name
-            if sid in resultado:
-                resultado_por_aluno[sid] = resultado[sid]
+            if sid in por_aluno:
+                desempenho_por_aluno[sid] = por_aluno[sid]
+        results_all.extend(validos)
 
-    disciplinas_info = list(disciplinas_by_id.values())
-    return disciplinas_info, resultado_por_aluno, course_name_por_aluno
+    has_mat = True if any(x is True for x in has_mat_flags) else (
+        False if any(x is False for x in has_mat_flags) else None
+    )
+    return list(disciplinas_by_id.values()), desempenho_por_aluno, course_name_por_aluno, results_all, has_mat
 
 
-def _media_de_disciplinas(disc_data: Dict[str, Dict[str, Any]]) -> Tuple[Optional[float], Optional[float]]:
-    if not disc_data:
-        return None, None
-    profs = [d["proficiency"] for d in disc_data.values() if d.get("proficiency") is not None]
-    grades = [d["grade"] for d in disc_data.values() if d.get("grade") is not None]
-    media_prof = (sum(profs) / len(profs)) if profs else None
-    media_nota = (sum(grades) / len(grades)) if grades else None
-    return media_prof, media_nota
+def _classification_bucket_key(label: Optional[str]) -> Optional[str]:
+    if not label:
+        return None
+    low = str(label).lower()
+    if "abaixo" in low:
+        return "abaixo_do_basico"
+    if "básico" in low or "basico" in low:
+        return "basico"
+    if "adequado" in low:
+        return "adequado"
+    if "avançado" in low or "avancado" in low:
+        return "avancado"
+    return None
 
 
 class InseAvaliacaoService:
@@ -494,24 +529,14 @@ class InseAvaliacaoService:
         raca_cor_grupo: Optional[str] = None,
         periodo_inicio: Optional[str] = None,
         periodo_fim: Optional[str] = None,
+        alunos: str = "todos",
     ) -> Dict[str, Any]:
         """
         Gera o relatório completo INSE x Avaliação.
 
-        Args:
-            form_id: ID do formulário
-            filters: state, municipio, escola, serie, turma
-            avaliacao_id: ID da avaliação (test_id) ou "all" (última prova do aluno)
-            page: Página da lista de alunos
-            limit: Limite por página
-            periodo_inicio/periodo_fim: YYYY-MM opcional — filtra SOMENTE data de
-            aplicação das avaliações (ClassTest.application). O questionário entra
-            sempre pelo escopo territorial/série/turma, sem filtro de data de resposta.
-
-        Returns:
-            dict com resumo, distribuição INSE, distribuição proficiência e lista de alunos
+        ``alunos``: mesmo contrato de Resultados (todos|regular|regular_adap|adap).
+        Desempenho via EvaluationResult / ResultadoEscopo. Mantém avaliacao=all e período.
         """
-        # Import local para não piorar ciclos (unique_response_scope ↔ results_service).
         from app.socioeconomic_forms.services.inse_avaliacao_selection import (
             avaliacao_titulo_relatorio,
             format_periodo_label,
@@ -521,6 +546,8 @@ class InseAvaliacaoService:
         from app.socioeconomic_forms.services.unique_response_scope import (
             pick_latest_unique_by_student,
         )
+
+        alunos_filtro = parse_alunos_filtro(alunos)
 
         form = Form.query.get(form_id)
         if not form:
@@ -536,15 +563,26 @@ class InseAvaliacaoService:
         bounds = periodo_bounds(periodo_inicio, periodo_fim)
         periodo_label = format_periodo_label(periodo_inicio, periodo_fim)
 
-        # 0) Total que receberam o formulário no escopo (form_recipients + mesmo escopo dos filtros)
-        total_receberam_formulario = ResultsService.count_recipients_in_scope(form_id, filters)
+        # 0) Destinatários no escopo territorial, já recortados por alunos.
+        total_receberam_formulario = ResultsService.count_recipients_in_scope(
+            form_id, filters, alunos=alunos_filtro
+        )
 
-        # 1) Alunos do escopo (responderam ao formulário e passaram nos filtros).
-        #    Período NÃO filtra data de resposta do questionário — só as provas.
+        # 1) Respondentes do socioeconômico (período NÃO filtra data de resposta).
         query = ResultsService._build_base_query(form_id, filters)
-        results_raw = pick_latest_unique_by_student(query.all())
+        results_raw_all = pick_latest_unique_by_student(query.all())
 
-        # Opções de filtro por raça/cor com base no escopo antes do filtro de raça.
+        students_all = [row[2] for row in results_raw_all]
+        allowed_ids = {
+            str(getattr(s, "id", ""))
+            for s in filtrar_alunos_resultado(students_all, alunos_filtro)
+            if getattr(s, "id", None)
+        }
+        results_raw = [
+            row for row in results_raw_all
+            if str(getattr(row[2], "id", "")) in allowed_ids
+        ]
+
         opcoes_raca_cor = defaultdict(int)
         opcoes_raca_cor_grupo = defaultdict(int)
         raca_por_student = {}
@@ -556,7 +594,6 @@ class InseAvaliacaoService:
             opcoes_raca_cor[race_raw or "NaoInformada"] += 1
             opcoes_raca_cor_grupo[_race_group(race_raw)] += 1
 
-        # Filtro por raça/cor (backend), aplicado antes de qualquer cálculo/paginação.
         target_raca = _normalize_str(raca_cor)
         target_raca_grupo = _normalize_str(raca_cor_grupo)
         if target_raca or target_raca_grupo:
@@ -585,6 +622,7 @@ class InseAvaliacaoService:
 
         filtros_out = {
             **filters,
+            "alunos": alunos_filtro,
             **({"raca_cor": target_raca} if target_raca else {}),
             **({"raca_cor_grupo": target_raca_grupo} if target_raca_grupo else {}),
             **({"periodo_inicio": periodo_inicio} if periodo_inicio else {}),
@@ -601,7 +639,7 @@ class InseAvaliacaoService:
         )
 
         if total_alunos_questionario == 0 and not results_raw:
-            return InseAvaliacaoService._empty_report(
+            empty = InseAvaliacaoService._empty_report(
                 form,
                 test,
                 avaliacao_key,
@@ -613,18 +651,27 @@ class InseAvaliacaoService:
                 raca_cor=target_raca,
                 raca_cor_grupo=target_raca_grupo,
                 avaliacao_titulo=avaliacao_titulo,
+                alunos=alunos_filtro,
             )
+            return empty
 
-        # 2) INSE + mapeamento de prova + proficiência (escopo completo antes do filtro de raça)
+        # 2) INSE + mapeamento de prova + EvaluationResult (escopo antes do filtro de raça)
         students_full = [row[2] for row in results_raw]
+        students_by_id = {str(s.id): s for s in students_full}
         mapeamento_full = resolve_avaliacao_por_aluno(
             students_full,
             filters,
             avaliacao_id=avaliacao_key,
             bounds=bounds,
         )
-        disciplinas_info, resultado_por_aluno_por_disciplina, course_name_por_aluno = (
-            _carregar_proficiencia_por_mapeamento(mapeamento_full)
+        (
+            disciplinas_info,
+            desempenho_por_aluno,
+            course_name_por_aluno,
+            results_validos_full,
+            has_mat,
+        ) = _carregar_proficiencia_por_mapeamento(
+            mapeamento_full, students_by_id, alunos=alunos_filtro
         )
         default_course = _course_name_for_test(test) if test else "Anos Iniciais"
 
@@ -644,18 +691,21 @@ class InseAvaliacaoService:
         for row in results_raw:
             _response, _user, student, *_rest = row
             sid = str(student.id)
-            disc_data = resultado_por_aluno_por_disciplina.get(sid, {})
-            media_prof, media_nota = _media_de_disciplinas(disc_data)
+            geral = (desempenho_por_aluno.get(sid) or {}).get("geral") or {}
             race_raw = raca_por_student.get(student.id)
             inse_data = inse_por_aluno.get(sid, {})
             metricas_full.append({
                 "raca_cor": race_raw or "NaoInformada",
                 "inse_nivel": inse_data.get("nivel"),
-                "media_proficiencia": media_prof,
-                "media_nota": media_nota,
+                "media_proficiencia": geral.get("proficiency"),
+                "media_nota": geral.get("grade"),
             })
 
-        comparativos = _build_comparativos(metricas_full)
+        comparativos = _build_comparativos(
+            metricas_full,
+            course_name=default_course,
+            has_matematica=has_mat,
+        )
 
         if total_alunos_questionario == 0:
             empty = InseAvaliacaoService._empty_report(
@@ -670,13 +720,15 @@ class InseAvaliacaoService:
                 raca_cor=target_raca,
                 raca_cor_grupo=target_raca_grupo,
                 avaliacao_titulo=avaliacao_titulo,
+                alunos=alunos_filtro,
             )
             empty["disciplinas_avaliacao"] = disciplinas_info
             empty.update(comparativos)
             return empty
 
-        # 3) Agregados do escopo FILTRADO (raça/cor) — resumo + distribuições
+        # 3) Agregados do escopo FILTRADO (raça/cor)
         student_ids = [str(row[2].id) for row in results]
+        student_ids_set = set(student_ids)
         distribuicao_inse = {i: {"quantidade": 0, "porcentagem": 0.0} for i in range(1, 9)}
         soma_inse = 0.0
         count_inse_valido = 0
@@ -698,38 +750,33 @@ class InseAvaliacaoService:
 
         inse_medio = (soma_inse / count_inse_valido) if count_inse_valido else 0.0
 
-        soma_media_alunos = 0.0
-        count_alunos_com_proficiencia = 0
+        results_filtrados = [
+            r for r in results_validos_full
+            if str(getattr(r, "student_id", "")) in student_ids_set
+        ]
+        target_level = _target_level_from_filters(filters)
+        _nota_escopo, media_proficiencia_escopo = hierarchical_mean_grade_and_proficiency(
+            results_filtrados,
+            target_level,
+            course_name=default_course or "Anos Iniciais",
+            subject_name="GERAL",
+            has_matematica=has_mat,
+        )
+
         total_com_prova = 0
         total_questionario_e_prova = 0
         classificacoes = defaultdict(int)
         for student_id in student_ids:
-            tem_prova = mapeamento_full.get(student_id) is not None
-            if tem_prova:
+            if mapeamento_full.get(student_id) is not None:
                 total_com_prova += 1
-            disc_data = resultado_por_aluno_por_disciplina.get(student_id, {})
-            if not disc_data:
-                continue
-            total_questionario_e_prova += 1
-            profs = [d["proficiency"] for d in disc_data.values()]
-            media_aluno = sum(profs) / len(profs) if profs else 0.0
-            soma_media_alunos += media_aluno
-            count_alunos_com_proficiencia += 1
-            course_name = course_name_por_aluno.get(student_id, default_course)
-            nivel = _nivel_proficiencia_geral(media_aluno, course_name)
-            if nivel:
-                if nivel == "Abaixo do Básico":
-                    classificacoes["abaixo_do_basico"] += 1
-                elif nivel == "Básico":
-                    classificacoes["basico"] += 1
-                elif nivel == "Adequado":
-                    classificacoes["adequado"] += 1
-                elif nivel == "Avançado":
-                    classificacoes["avancado"] += 1
-        media_proficiencia_escopo = (
-            soma_media_alunos / count_alunos_com_proficiencia
-            if count_alunos_com_proficiencia else 0.0
-        )
+            desempenho = desempenho_por_aluno.get(student_id) or {}
+            geral = desempenho.get("geral") or {}
+            if geral.get("proficiency") is not None or (desempenho.get("disciplinas") or {}):
+                total_questionario_e_prova += 1
+            bucket = _classification_bucket_key(geral.get("classification"))
+            if bucket:
+                classificacoes[bucket] += 1
+
         total_class = sum(classificacoes.values())
         distribuicao_proficiencia = {
             "abaixo_do_basico": classificacoes["abaixo_do_basico"],
@@ -750,7 +797,7 @@ class InseAvaliacaoService:
             ) if total_class else 0,
         }
 
-        # 4) Lista de alunos (paginada) — escopo filtrado
+        # 4) Lista de alunos (paginada)
         start = (page - 1) * limit
         end = start + limit
         rows_paginados = results[start:end]
@@ -759,17 +806,17 @@ class InseAvaliacaoService:
         for row in rows_paginados:
             response, user, student, school, grade, class_, city = row
             sid = str(student.id)
-            resultado_aluno = resultado_por_aluno_por_disciplina.get(sid, {})
+            desempenho = desempenho_por_aluno.get(sid) or {}
+            disc_map = desempenho.get("disciplinas") or {}
+            geral = desempenho.get("geral") or {}
             inse_data = inse_por_aluno.get(sid, {})
             mapa = mapeamento_full.get(sid)
             course_name = course_name_por_aluno.get(sid, default_course)
 
             disciplinas_aluno = []
             for disc in disciplinas_info:
-                sid = disc["id"]
-                nome = disc["nome"]
-                d = resultado_aluno.get(sid) or {}
-                # Ausência em disciplina ≠ 0: só preenche quando há resultado.
+                disc_id = disc["id"]
+                d = disc_map.get(disc_id) or {}
                 if d and d.get("proficiency") is not None:
                     proficiencia_val = _format_decimal(d.get("proficiency"))
                     nota_val = _format_decimal(d.get("grade")) if d.get("grade") is not None else None
@@ -779,22 +826,36 @@ class InseAvaliacaoService:
                     nota_val = None
                     classificacao_val = None
                 disciplinas_aluno.append({
-                    "id": sid,
-                    "nome": nome,
+                    "id": disc_id,
+                    "nome": disc["nome"],
                     "proficiencia": proficiencia_val,
                     "nota": nota_val,
                     "nivel_proficiencia": classificacao_val,
                 })
 
-            media_prof, media_nota = _media_de_disciplinas(resultado_aluno)
-            if media_prof is not None:
-                classificacao_principal = _nivel_proficiencia_geral(media_prof, course_name)
-            else:
-                classificacao_principal = None
+            media_prof = geral.get("proficiency")
+            media_nota = geral.get("grade")
+            classificacao_principal = geral.get("classification")
+            if media_prof is None and disciplinas_aluno:
+                profs = [d["proficiencia"] for d in disciplinas_aluno if d.get("proficiencia") is not None]
+                if profs:
+                    media_prof = sum(profs) / len(profs)
+                    media_nota = EvaluationCalculator.calculate_grade(
+                        float(media_prof),
+                        course_name or "Anos Iniciais",
+                        "GERAL",
+                        has_matematica=has_mat,
+                    )
+                    classificacao_principal = EvaluationCalculator.determine_classification(
+                        float(media_prof),
+                        course_name or "Anos Iniciais",
+                        "GERAL",
+                        has_matematica=has_mat,
+                    )
 
             alunos_lista.append({
                 "id": str(user.id),
-                "student_id": str(student.id),
+                "student_id": sid,
                 "nome_completo": (user.name or student.name or "").strip() or "—",
                 "disciplinas": disciplinas_aluno,
                 "proficiencia_media": _format_decimal(media_prof) if media_prof is not None else None,
@@ -822,6 +883,8 @@ class InseAvaliacaoService:
             "avaliacaoId": avaliacao_key,
             "avaliacaoTitulo": avaliacao_titulo,
             "filtros": filtros_out,
+            "filtros_aplicados": {"alunos": alunos_filtro},
+            "filtros_alunos_opcoes": list(ALUNOS_FILTROS),
             "resumo": {
                 "total_receberam_formulario": total_receberam_formulario,
                 "total_alunos_questionario": total_alunos_questionario,
@@ -877,13 +940,15 @@ class InseAvaliacaoService:
         raca_cor: Optional[str] = None,
         raca_cor_grupo: Optional[str] = None,
         avaliacao_titulo: Optional[str] = None,
+        alunos: str = "todos",
     ) -> Dict[str, Any]:
         from app.socioeconomic_forms.services.inse_avaliacao_selection import (
             avaliacao_titulo_relatorio,
         )
 
+        alunos_filtro = parse_alunos_filtro(alunos)
         if test is not None and avaliacao_id and str(avaliacao_id).lower() != "all":
-            disciplinas_info, _ = _disciplinas_e_proficiencia_por_aluno(str(test.id), test, [])
+            disciplinas_info = _disciplinas_da_avaliacao(test)
         else:
             disciplinas_info = []
         titulo = avaliacao_titulo or avaliacao_titulo_relatorio(
@@ -896,9 +961,12 @@ class InseAvaliacaoService:
             "avaliacaoTitulo": titulo,
             "filtros": {
                 **(filters or {}),
+                "alunos": alunos_filtro,
                 **({"raca_cor": raca_cor} if raca_cor else {}),
                 **({"raca_cor_grupo": raca_cor_grupo} if raca_cor_grupo else {}),
             },
+            "filtros_aplicados": {"alunos": alunos_filtro},
+            "filtros_alunos_opcoes": list(ALUNOS_FILTROS),
             "resumo": {
                 "total_receberam_formulario": total_receberam_formulario,
                 "total_alunos_questionario": 0,

@@ -225,9 +225,8 @@ def get_inse_avaliacao_report(form_id):
     Relatório INSE x Avaliação: cruza respostas do formulário socioeconômico com resultados
     da avaliação (proficiência por disciplina, INSE por aluno).
 
-    Também retorna comparativos agregados (médias por raça/cor, por nível INSE e
-    cruzamento raça×INSE), sempre calculados no backend sobre o escopo completo
-    (filtros territoriais/avaliação), independentemente do filtro de raça da tabela.
+    Desempenho vem de EvaluationResult + ResultadoEscopo (Regra B / ADAP), não de StudentAnswer.
+    Comparativos usam o escopo territorial completo (antes do filtro de raça), já recortado por ``alunos``.
 
     Query params:
     - state: Estado (ex: "SP")
@@ -236,6 +235,7 @@ def get_inse_avaliacao_report(form_id):
     - serie: ID da série (UUID)
     - turma: ID da turma (UUID)
     - avaliacao: ID da avaliação (test_id) ou "all" (última prova do aluno) — obrigatório
+    - alunos: universo (todos|regular|regular_adap|adap). Default: todos
     - periodo_inicio / periodo_fim: YYYY-MM opcional — filtra só aplicação das avaliações
       (o questionário não é filtrado por data de resposta)
     - raca_cor: valor exato de q5 (ex.: Branca, Preta, Parda, Indígena)
@@ -243,6 +243,12 @@ def get_inse_avaliacao_report(form_id):
     - page: Página da lista de alunos (default: 1)
     - limit: Limite por página (default: 50)
     """
+    from app.services.alunos_resultado_filtro import (
+        ALUNOS_FILTROS,
+        AlunosFiltroInvalido,
+        parse_alunos_filtro,
+    )
+
     try:
         filters = {
             'state': request.args.get('state'),
@@ -255,6 +261,10 @@ def get_inse_avaliacao_report(form_id):
         avaliacao_id = request.args.get('avaliacao')
         if not avaliacao_id:
             return jsonify({"error": "Parâmetro 'avaliacao' é obrigatório"}), 400
+        try:
+            alunos_filtro = parse_alunos_filtro(request.args.get("alunos"))
+        except AlunosFiltroInvalido as exc:
+            return jsonify({"error": str(exc), "opcoes": list(ALUNOS_FILTROS)}), 400
         page = int(request.args.get('page', 1))
         limit = int(request.args.get('limit', 50))
         raca_cor = request.args.get('raca_cor')
@@ -272,6 +282,7 @@ def get_inse_avaliacao_report(form_id):
             raca_cor_grupo=raca_cor_grupo,
             periodo_inicio=periodo_inicio,
             periodo_fim=periodo_fim,
+            alunos=alunos_filtro,
         )
         return jsonify(result), 200
     except ValueError as e:

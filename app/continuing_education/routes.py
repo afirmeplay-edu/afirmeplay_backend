@@ -2,12 +2,14 @@
 """Rotas REST do módulo Formação Continuada."""
 from __future__ import annotations
 
+from io import BytesIO
 import logging
 
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, jsonify, request, send_file
 from flask_jwt_extended import jwt_required
 
 from app import db
+from app.continuing_education.reports import ContinuingEducationReportService
 from app.continuing_education.services import (
     ConflictError,
     ContinuingEducationService,
@@ -360,3 +362,75 @@ def get_attendance_sheet(formation_id: str, meeting_id: str):
         return jsonify(result), 200
     except Exception as exc:
         return _handle_service_error(exc, "Erro ao gerar lista de presença")
+
+
+# ======================================================================
+# 5. Relatórios e Exportação (Cards 4.1, 4.2 e 4.3)
+# ======================================================================
+
+
+@bp.route("/formations/<string:formation_id>/reports/professionals", methods=["GET"])
+@jwt_required()
+@requires_city_context
+@role_required(*_ALLOWED_ROLES)
+def report_by_professional(formation_id: str):
+    situation = request.args.get("situation", "all")
+    search = request.args.get("search")
+    try:
+        result = ContinuingEducationReportService.professionals_report(
+            formation_id,
+            situation=situation,
+            search=search,
+        )
+        return jsonify(result), 200
+    except Exception as exc:
+        return _handle_service_error(exc, "Erro ao gerar relatório por profissional")
+
+
+@bp.route("/formations/<string:formation_id>/reports/meetings", methods=["GET"])
+@jwt_required()
+@requires_city_context
+@role_required(*_ALLOWED_ROLES)
+def report_by_meeting(formation_id: str):
+    try:
+        result = ContinuingEducationReportService.meetings_report(formation_id)
+        return jsonify(result), 200
+    except Exception as exc:
+        return _handle_service_error(exc, "Erro ao gerar relatório por encontro")
+
+
+@bp.route("/formations/<string:formation_id>/reports/print", methods=["GET"])
+@jwt_required()
+@requires_city_context
+@role_required(*_ALLOWED_ROLES)
+def report_print(formation_id: str):
+    try:
+        result = ContinuingEducationReportService.print_report(formation_id)
+        return jsonify(result), 200
+    except Exception as exc:
+        return _handle_service_error(exc, "Erro ao gerar dados para impressão do relatório")
+
+
+@bp.route("/formations/<string:formation_id>/reports/export.xlsx", methods=["GET"])
+@jwt_required()
+@requires_city_context
+@role_required(*_ALLOWED_ROLES)
+def report_export_excel(formation_id: str):
+    situation = request.args.get("situation", "all")
+    search = request.args.get("search")
+    try:
+        xlsx_bytes, filename = ContinuingEducationReportService.export_excel(
+            formation_id,
+            situation=situation,
+            search=search,
+        )
+        return send_file(
+            BytesIO(xlsx_bytes),
+            mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            as_attachment=True,
+            download_name=filename,
+            max_age=0,
+        )
+    except Exception as exc:
+        return _handle_service_error(exc, "Erro ao exportar relatório em Excel")
+

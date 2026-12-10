@@ -43,6 +43,7 @@ BASIC_FEATURES: FrozenSet[str] = frozenset({
     "filters",
     # Temporariamente no basic: todos os municípios têm acesso ao Afirme Ler.
     "afirme_reading",
+    "continuing_education",
 })
 
 # Exclusivas do plus (vazio por enquanto — afirme_reading liberado no basic)

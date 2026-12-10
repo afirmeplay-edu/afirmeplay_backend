@@ -28,7 +28,10 @@ from app.services.alunos_resultado_filtro import (
     filtrar_alunos_resultado,
     parse_alunos_filtro,
 )
-from app.services.resultado_escopo import resultados_validos
+from app.services.resultado_escopo import (
+    carregar as carregar_resultado_escopo,
+    resultados_validos,
+)
 from app.services.contexto_avaliacao import resolve_contexto_avaliacao
 from app.utils.school_equal_weight_means import (
     granularidade_to_hierarchical_target,
@@ -515,6 +518,120 @@ def _classification_bucket_key(label: Optional[str]) -> Optional[str]:
     return None
 
 
+def _calcular_proficiencia_e_classificacao_card(
+    *,
+    mode_all: bool,
+    avaliacao_key: str,
+    filters: Dict[str, Any],
+    alunos_filtro: str,
+    target_raca: Optional[str],
+    target_raca_grupo: Optional[str],
+    bounds: Optional[Any],
+    results_filtrados: Sequence[Any],
+    course_name_por_aluno: Dict[str, str],
+    default_course: str,
+    has_mat: Optional[bool],
+    target_level: str,
+) -> Tuple[float, Optional[str]]:
+    """
+    Calcula a proficiência média e a classificação oficial do card "Proficiência Média".
+
+    - Avaliação específica sem filtro de raça/cor e sem período: delega para a fachada
+      central ``ResultadoEscopo.carregar(...)`` (mesmo caminho da tela Resultados).
+    - Fallback (avaliação "all", filtro de raça/cor ou período preenchido): mantém a
+      agregação hierárquica (Regra B) sobre ``results_filtrados`` e classifica essa
+      média via ``EvaluationCalculator.determine_classification`` (ou ``None`` quando
+      não houver resultados ou houver cursos misturados).
+    """
+    if not mode_all and not target_raca and not target_raca_grupo and bounds is None:
+        from app.socioeconomic_forms.services.inse_avaliacao_selection import (
+            _applications_by_class,
+            _split_ids,
+        )
+
+        apps = _applications_by_class(
+            filters,
+            bounds=None,
+            test_ids=[avaliacao_key],
+        )
+        applied_class_ids = list(
+            dict.fromkeys(str(a["class_id"]) for a in apps if a.get("class_id"))
+        )
+        school_ids = _split_ids(filters.get("escola"))
+        serie_ids = _split_ids(filters.get("serie"))
+        turma_ids = _split_ids(filters.get("turma"))
+
+        escopo = {
+            "municipio_id": filters.get("municipio"),
+            "school_ids": school_ids or None,
+            "school_id": school_ids[0] if len(school_ids) == 1 else None,
+            "serie_id": serie_ids[0] if len(serie_ids) == 1 else None,
+            "class_id": turma_ids[0] if len(turma_ids) == 1 else None,
+            "class_ids": applied_class_ids,
+            "nivel": target_level,
+        }
+        payload = carregar_resultado_escopo(
+            [avaliacao_key],
+            escopo=escopo,
+            alunos=alunos_filtro,
+            modalidade="online",
+            target_level=target_level,
+        )
+        return (
+            float(payload.indicadores.proficiencia_media or 0.0),
+            payload.indicadores.classificacao,
+        )
+
+    validos_com_prof = [
+        r for r in (results_filtrados or [])
+        if getattr(r, "proficiency", None) is not None
+    ]
+    if not validos_com_prof:
+        return 0.0, None
+
+    if mode_all:
+        cursos = {
+            (course_name_por_aluno.get(str(getattr(r, "student_id", ""))) or "").strip()
+            for r in validos_com_prof
+        }
+        cursos.discard("")
+        course_para_calculo = (
+            next(iter(cursos)) if len(cursos) == 1 else (default_course or "Anos Iniciais")
+        )
+        _nota_escopo, media_proficiencia_escopo = hierarchical_mean_grade_and_proficiency(
+            validos_com_prof,
+            target_level,
+            course_name=course_para_calculo,
+            subject_name="GERAL",
+            has_matematica=has_mat,
+        )
+        if len(cursos) != 1:
+            return float(media_proficiencia_escopo), None
+        nivel_classificacao = EvaluationCalculator.determine_classification(
+            float(media_proficiencia_escopo),
+            course_para_calculo,
+            "GERAL",
+            has_matematica=has_mat,
+        )
+        return float(media_proficiencia_escopo), nivel_classificacao
+
+    course_para_calculo = default_course or "Anos Iniciais"
+    _nota_escopo, media_proficiencia_escopo = hierarchical_mean_grade_and_proficiency(
+        validos_com_prof,
+        target_level,
+        course_name=course_para_calculo,
+        subject_name="GERAL",
+        has_matematica=has_mat,
+    )
+    nivel_classificacao = EvaluationCalculator.determine_classification(
+        float(media_proficiencia_escopo),
+        course_para_calculo,
+        "GERAL",
+        has_matematica=has_mat,
+    )
+    return float(media_proficiencia_escopo), nivel_classificacao
+
+
 class InseAvaliacaoService:
     """Serviço do relatório INSE x Avaliação."""
 
@@ -755,12 +872,21 @@ class InseAvaliacaoService:
             if str(getattr(r, "student_id", "")) in student_ids_set
         ]
         target_level = _target_level_from_filters(filters)
-        _nota_escopo, media_proficiencia_escopo = hierarchical_mean_grade_and_proficiency(
-            results_filtrados,
-            target_level,
-            course_name=default_course or "Anos Iniciais",
-            subject_name="GERAL",
-            has_matematica=has_mat,
+        media_proficiencia_escopo, nivel_classificacao_escopo = (
+            _calcular_proficiencia_e_classificacao_card(
+                mode_all=mode_all,
+                avaliacao_key=avaliacao_key,
+                filters=filters,
+                alunos_filtro=alunos_filtro,
+                target_raca=target_raca,
+                target_raca_grupo=target_raca_grupo,
+                bounds=bounds,
+                results_filtrados=results_filtrados,
+                course_name_por_aluno=course_name_por_aluno,
+                default_course=default_course,
+                has_mat=has_mat,
+                target_level=target_level,
+            )
         )
 
         total_com_prova = 0
@@ -894,6 +1020,7 @@ class InseAvaliacaoService:
                 "total_com_prova": total_com_prova,
                 "total_questionario_e_prova": total_questionario_e_prova,
                 "media_proficiencia_escopo": _format_decimal(media_proficiencia_escopo),
+                "nivel_classificacao": nivel_classificacao_escopo,
                 "inse_medio": _format_decimal(inse_medio),
                 "participacao_numerador_label": "Responderam o questionário",
                 "participacao_denominador_label": "Receberam o formulário",
@@ -976,6 +1103,7 @@ class InseAvaliacaoService:
                 "total_com_prova": 0,
                 "total_questionario_e_prova": 0,
                 "media_proficiencia_escopo": 0.0,
+                "nivel_classificacao": None,
                 "inse_medio": 0.0,
                 "participacao_numerador_label": "Responderam o questionário",
                 "participacao_denominador_label": "Receberam o formulário",

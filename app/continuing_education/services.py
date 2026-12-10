@@ -7,6 +7,7 @@ from datetime import date, datetime, timezone
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from app import db
+from app.continuing_education.certificate_storage import delete_objects_best_effort
 from app.continuing_education.calendar_sync import (
     delete_meeting_calendar_event,
     sync_formation_calendar_events,
@@ -18,6 +19,8 @@ from app.continuing_education.models import (
     VALID_ATTENDANCE_STATUSES,
     VALID_PARTICIPANT_ROLES,
     ContinuingEducationAttendance,
+    ContinuingEducationCertificate,
+    ContinuingEducationCertificateFile,
     ContinuingEducationFormation,
     ContinuingEducationMeeting,
     ContinuingEducationParticipant,
@@ -468,6 +471,15 @@ class ContinuingEducationService:
         city_id = _require_city_id()
         formation = _get_formation_or_404(formation_id, city_id=city_id)
 
+        certificate_count = ContinuingEducationCertificate.query.filter_by(
+            formation_id=formation.id
+        ).count()
+        if certificate_count > 0:
+            raise ConflictError(
+                "Não é possível excluir uma formação que já possui certificados emitidos (inclusive revogados).",
+                payload={"hasCertificates": True, "certificateCount": certificate_count},
+            )
+
         meeting_ids = [m.id for m in (formation.meetings or [])]
         if meeting_ids:
             recorded_count = ContinuingEducationAttendance.query.filter(
@@ -483,8 +495,19 @@ class ContinuingEducationService:
         for meeting in list(formation.meetings or []):
             delete_meeting_calendar_event(meeting)
 
+        file_objects = [
+            (f.minio_bucket, f.minio_object_name)
+            for f in ContinuingEducationCertificateFile.query.filter_by(formation_id=formation.id).all()
+        ]
+        ContinuingEducationCertificateFile.query.filter_by(formation_id=formation.id).delete(
+            synchronize_session=False
+        )
+
         db.session.delete(formation)
         db.session.commit()
+
+        # Limpeza best-effort dos arquivos do certificado no storage (após commit bem-sucedido).
+        delete_objects_best_effort(file_objects)
 
     @staticmethod
     def get_dashboard(formation_id: str) -> Dict[str, Any]:
@@ -573,7 +596,7 @@ class ContinuingEducationService:
                 "needsProfessionalsLink": linked_count == 0,
                 "pendingMeetingsCount": max(0, total_meetings - calls_completed),
                 "pendingAttendancesCount": total_pending_attendances,
-                "certificatesEnabled": False,
+                "certificatesEnabled": True,
             },
         }
 
@@ -951,6 +974,21 @@ class ContinuingEducationService:
                 ContinuingEducationAttendance.user_id == str(target_user_id),
                 ContinuingEducationAttendance.status.in_(list(RECORDED_ATTENDANCE_STATUSES)),
             ).count()
+
+        issued_certificate_count = ContinuingEducationCertificate.query.filter_by(
+            formation_id=formation.id,
+            user_id=str(target_user_id),
+            status="issued",
+        ).count()
+        if issued_certificate_count > 0:
+            raise ConflictError(
+                "Este profissional possui certificado emitido nesta formação e não pode ser desvinculado. "
+                "Revogue o certificado antes de desvincular.",
+                payload={
+                    "hasCertificate": True,
+                    "certificateCount": issued_certificate_count,
+                },
+            )
 
         if recorded_count > 0 and not confirm:
             raise ConflictError(

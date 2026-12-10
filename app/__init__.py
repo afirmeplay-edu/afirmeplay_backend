@@ -345,7 +345,7 @@ def create_app():
     from app.answer_sheet_import.routes import bp as answer_sheet_import_bp
     from app.logistics import bp as logistics_bp
     from app.notifications import bp as notifications_bp
-    from app.continuing_education import bp as continuing_education_bp
+    from app.continuing_education import bp as continuing_education_bp, certificate_bp as continuing_education_certificate_bp
 
     # Importar rotas de report_analysis (processamento assíncrono)
     from app.report_analysis import routes as report_analysis_routes
@@ -425,6 +425,7 @@ def create_app():
     app.register_blueprint(logistics_bp)
     app.register_blueprint(notifications_bp)
     app.register_blueprint(continuing_education_bp)
+    app.register_blueprint(continuing_education_certificate_bp)
 
     from app.routes.mobile import mobile_bp
     app.register_blueprint(mobile_bp)
@@ -548,6 +549,8 @@ def create_app():
         ContinuingEducationMeeting,
         ContinuingEducationParticipant,
         ContinuingEducationAttendance,
+        ContinuingEducationCertificateFile,
+        ContinuingEducationCertificate,
     )
 
     # Rota para servir o arquivo swagger.yaml a partir do diretório raiz do projeto

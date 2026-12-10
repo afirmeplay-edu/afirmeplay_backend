@@ -14,9 +14,14 @@ from sqlalchemy.ext.compiler import compiles
 
 from app import db
 from app.continuing_education.calendar_sync import CALENDAR_EVENT_KIND
-from app.continuing_education.ddl import get_continuing_education_tables_ddl
+from app.continuing_education.ddl import (
+    get_continuing_education_certificates_ddl,
+    get_continuing_education_tables_ddl,
+)
 from app.continuing_education.models import (
     ContinuingEducationAttendance,
+    ContinuingEducationCertificate,
+    ContinuingEducationCertificateFile,
     ContinuingEducationFormation,
     ContinuingEducationMeeting,
     ContinuingEducationParticipant,
@@ -70,6 +75,8 @@ def ce_app():
         ContinuingEducationMeeting.__table__,
         ContinuingEducationParticipant.__table__,
         ContinuingEducationAttendance.__table__,
+        ContinuingEducationCertificateFile.__table__,
+        ContinuingEducationCertificate.__table__,
     ]
 
     with app.app_context():
@@ -164,8 +171,16 @@ def test_ddl_and_feature_flag():
     assert '"city_abc123".continuing_education_attendances' in ddl
     assert "continuing_education" in BASIC_FEATURES
 
+    cert_ddl = get_continuing_education_certificates_ddl("city_abc123")
+    assert '"city_abc123".continuing_education_certificate_files' in cert_ddl
+    assert "continuing_education_certificate_layouts" not in cert_ddl
+    assert '"city_abc123".continuing_education_certificates' in cert_ddl
+    assert "uq_ce_certificate_issued_per_user" in cert_ddl
+
     with pytest.raises(ValueError):
         get_continuing_education_tables_ddl("public")
+    with pytest.raises(ValueError):
+        get_continuing_education_certificates_ddl("public")
 
 
 def test_full_continuing_education_flow_and_calendar_sync(ce_app):
@@ -322,7 +337,7 @@ def test_full_continuing_education_flow_and_calendar_sync(ce_app):
         assert ind["completedMinutes"] == 540
         assert ind["attendanceRatePercent"] == round((540 / 630) * 100, 1)
         assert dashboard["participationByMeeting"][0]["presentCount"] == 3
-        assert dashboard["nextActions"]["certificatesEnabled"] is False
+        assert dashboard["nextActions"]["certificatesEnabled"] is True
 
         # 9. Lista de presença para impressão (JSON)
         sheet = ContinuingEducationService.get_attendance_sheet(

@@ -9,6 +9,71 @@ def _safe_city_schema(schema: str) -> str:
     return schema
 
 
+def get_continuing_education_certificates_ddl(schema: str) -> str:
+    """
+    DDL idempotente das tabelas de certificados de Formação Continuada (Fase 5).
+    Depende de continuing_education_formations (aplicada por get_continuing_education_tables_ddl).
+    """
+    schema = _safe_city_schema(schema)
+    return f"""
+CREATE TABLE IF NOT EXISTS "{schema}".continuing_education_certificate_files (
+    id VARCHAR PRIMARY KEY,
+    formation_id VARCHAR NOT NULL REFERENCES "{schema}".continuing_education_formations(id) ON DELETE CASCADE,
+    side VARCHAR(10) NOT NULL,
+    original_filename VARCHAR(255) NOT NULL,
+    mime_type VARCHAR(100) NOT NULL,
+    source_kind VARCHAR(10) NOT NULL,
+    minio_bucket VARCHAR(100) NOT NULL,
+    minio_object_name VARCHAR(500) NOT NULL,
+    page_width_pt DOUBLE PRECISION NOT NULL,
+    page_height_pt DOUBLE PRECISION NOT NULL,
+    image_width_px INTEGER,
+    image_height_px INTEGER,
+    fields JSON NOT NULL DEFAULT '[]',
+    uploaded_by VARCHAR NOT NULL REFERENCES public.users(id),
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT uq_ce_cert_file_side UNIQUE (formation_id, side),
+    CONSTRAINT chk_ce_cert_file_side CHECK (side IN ('front', 'back')),
+    CONSTRAINT chk_ce_cert_file_kind CHECK (source_kind IN ('png', 'jpeg', 'webp', 'pdf'))
+);
+COMMENT ON TABLE "{schema}".continuing_education_certificate_files IS 'Formação Continuada: arquivos do certificado (frente e verso) com as posições dos campos';
+
+CREATE TABLE IF NOT EXISTS "{schema}".continuing_education_certificates (
+    id VARCHAR PRIMARY KEY,
+    formation_id VARCHAR NOT NULL REFERENCES "{schema}".continuing_education_formations(id),
+    user_id VARCHAR NOT NULL REFERENCES public.users(id),
+    participant_name VARCHAR(255) NOT NULL,
+    code VARCHAR(32) NOT NULL,
+    status VARCHAR(20) NOT NULL DEFAULT 'issued',
+    issued_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    issued_by VARCHAR NOT NULL REFERENCES public.users(id),
+    revoked_at TIMESTAMP,
+    revoked_by VARCHAR REFERENCES public.users(id),
+    revocation_reason TEXT,
+    data_snapshot JSON NOT NULL,
+    layout_snapshot JSON NOT NULL,
+    minio_bucket VARCHAR(100) NOT NULL,
+    minio_object_name VARCHAR(500) NOT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT uq_ce_certificate_code UNIQUE (code),
+    CONSTRAINT chk_ce_certificate_status CHECK (status IN ('issued', 'revoked')),
+    CONSTRAINT chk_ce_certificate_revocation CHECK (
+        (status = 'issued' AND revoked_at IS NULL)
+        OR (status = 'revoked' AND revoked_at IS NOT NULL AND revocation_reason IS NOT NULL)
+    )
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_ce_certificate_issued_per_user
+    ON "{schema}".continuing_education_certificates(formation_id, user_id)
+    WHERE status = 'issued';
+CREATE INDEX IF NOT EXISTS ix_ce_certificates_formation
+    ON "{schema}".continuing_education_certificates(formation_id);
+CREATE INDEX IF NOT EXISTS ix_ce_certificates_user
+    ON "{schema}".continuing_education_certificates(user_id);
+COMMENT ON TABLE "{schema}".continuing_education_certificates IS 'Formação Continuada: certificados emitidos (com snapshot e revogação)';
+"""
+
+
 def get_continuing_education_tables_ddl(schema: str) -> str:
     """
     DDL idempotente das tabelas de Formação Continuada no schema city_xxx.

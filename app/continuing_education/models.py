@@ -5,9 +5,12 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 
+from sqlalchemy import text as sa_text
+
 from app import db
 
 VALID_PARTICIPANT_ROLES = frozenset({"professor", "diretor", "coordenador"})
+VALID_CERTIFICATE_STATUSES = frozenset({"issued", "revoked"})
 VALID_ATTENDANCE_STATUSES = frozenset({"pendente", "falta", "presente", "parcial"})
 RECORDED_ATTENDANCE_STATUSES = frozenset({"falta", "presente", "parcial"})
 PRESENT_ATTENDANCE_STATUSES = frozenset({"presente", "parcial"})
@@ -218,3 +221,124 @@ class ContinuingEducationAttendance(db.Model):
 
     meeting = db.relationship("ContinuingEducationMeeting", back_populates="attendances")
     user = db.relationship("User", foreign_keys=[user_id])
+
+
+class ContinuingEducationCertificateFile(db.Model):
+    """
+    Arquivo do certificado enviado pelo usuário (um por lado: frente e verso) e as posições
+    dos campos desenhadas no frontend. As coordenadas são normalizadas (origem no topo à esquerda).
+    """
+
+    __tablename__ = "continuing_education_certificate_files"
+    __table_args__ = (
+        db.UniqueConstraint("formation_id", "side", name="uq_ce_cert_file_side"),
+        db.CheckConstraint("side IN ('front', 'back')", name="chk_ce_cert_file_side"),
+        db.CheckConstraint("source_kind IN ('png', 'jpeg', 'webp', 'pdf')", name="chk_ce_cert_file_kind"),
+        {"schema": "tenant"},
+    )
+
+    id = db.Column(db.String, primary_key=True, default=lambda: str(uuid.uuid4()))
+    formation_id = db.Column(
+        db.String,
+        db.ForeignKey("tenant.continuing_education_formations.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    side = db.Column(db.String(10), nullable=False)
+    original_filename = db.Column(db.String(255), nullable=False)
+    mime_type = db.Column(db.String(100), nullable=False)
+    source_kind = db.Column(db.String(10), nullable=False)
+    minio_bucket = db.Column(db.String(100), nullable=False)
+    minio_object_name = db.Column(db.String(500), nullable=False)
+    page_width_pt = db.Column(db.Float, nullable=False)
+    page_height_pt = db.Column(db.Float, nullable=False)
+    image_width_px = db.Column(db.Integer, nullable=True)
+    image_height_px = db.Column(db.Integer, nullable=True)
+    fields = db.Column(db.JSON, nullable=False, default=list)
+    uploaded_by = db.Column(db.String, db.ForeignKey("public.users.id"), nullable=False)
+    created_at = db.Column(db.TIMESTAMP, server_default=db.text("CURRENT_TIMESTAMP"))
+    updated_at = db.Column(
+        db.TIMESTAMP,
+        server_default=db.text("CURRENT_TIMESTAMP"),
+        onupdate=db.text("CURRENT_TIMESTAMP"),
+    )
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "formationId": self.formation_id,
+            "side": self.side,
+            "originalFilename": self.original_filename,
+            "mimeType": self.mime_type,
+            "sourceKind": self.source_kind,
+            "pageWidthPt": self.page_width_pt,
+            "pageHeightPt": self.page_height_pt,
+            "imageWidthPx": self.image_width_px,
+            "imageHeightPx": self.image_height_px,
+            "updatedAt": self.updated_at.isoformat() if self.updated_at else None,
+        }
+
+
+class ContinuingEducationCertificate(db.Model):
+    """Certificado emitido para um profissional apto. Guarda snapshot de dados e layout."""
+
+    __tablename__ = "continuing_education_certificates"
+    __table_args__ = (
+        db.UniqueConstraint("code", name="uq_ce_certificate_code"),
+        db.CheckConstraint("status IN ('issued', 'revoked')", name="chk_ce_certificate_status"),
+        db.CheckConstraint(
+            "(status = 'issued' AND revoked_at IS NULL) OR "
+            "(status = 'revoked' AND revoked_at IS NOT NULL AND revocation_reason IS NOT NULL)",
+            name="chk_ce_certificate_revocation",
+        ),
+        db.Index(
+            "uq_ce_certificate_issued_per_user",
+            "formation_id",
+            "user_id",
+            unique=True,
+            postgresql_where=sa_text("status = 'issued'"),
+            sqlite_where=sa_text("status = 'issued'"),
+        ),
+        {"schema": "tenant"},
+    )
+
+    id = db.Column(db.String, primary_key=True, default=lambda: str(uuid.uuid4()))
+    formation_id = db.Column(
+        db.String,
+        db.ForeignKey("tenant.continuing_education_formations.id"),
+        nullable=False,
+        index=True,
+    )
+    user_id = db.Column(db.String, db.ForeignKey("public.users.id"), nullable=False, index=True)
+    participant_name = db.Column(db.String(255), nullable=False)
+    code = db.Column(db.String(32), nullable=False)
+    status = db.Column(db.String(20), nullable=False, default="issued")
+    issued_at = db.Column(db.TIMESTAMP, nullable=False, default=lambda: datetime.utcnow())
+    issued_by = db.Column(db.String, db.ForeignKey("public.users.id"), nullable=False)
+    revoked_at = db.Column(db.TIMESTAMP, nullable=True)
+    revoked_by = db.Column(db.String, db.ForeignKey("public.users.id"), nullable=True)
+    revocation_reason = db.Column(db.Text, nullable=True)
+    data_snapshot = db.Column(db.JSON, nullable=False)
+    layout_snapshot = db.Column(db.JSON, nullable=False)
+    minio_bucket = db.Column(db.String(100), nullable=False)
+    minio_object_name = db.Column(db.String(500), nullable=False)
+    created_at = db.Column(db.TIMESTAMP, server_default=db.text("CURRENT_TIMESTAMP"))
+
+    formation = db.relationship("ContinuingEducationFormation")
+
+    def to_dict(self) -> dict:
+        formation = self.formation
+        return {
+            "id": self.id,
+            "formationId": self.formation_id,
+            "formationTitle": formation.title if formation else None,
+            "userId": self.user_id,
+            "participantName": self.participant_name,
+            "code": self.code,
+            "status": self.status,
+            "issuedAt": self.issued_at.isoformat() if self.issued_at else None,
+            "issuedBy": self.issued_by,
+            "revokedAt": self.revoked_at.isoformat() if self.revoked_at else None,
+            "revokedBy": self.revoked_by,
+            "revocationReason": self.revocation_reason,
+        }

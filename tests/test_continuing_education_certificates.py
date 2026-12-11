@@ -302,9 +302,22 @@ def test_readiness_requires_front_file_and_participant_name():
 
 
 def test_validation_url_uses_frontend_base(monkeypatch):
-    monkeypatch.setenv("FRONTEND_URL", "https://app.exemplo.gov.br/")
-    url = build_validation_url("ABCD-EFGH-JKLM", "city-a")
-    assert url == "https://app.exemplo.gov.br/certificados/validar/ABCD-EFGH-JKLM?cityId=city-a"
+    monkeypatch.setenv("FRONTEND_URL", "https://afirmeplay.com.br/")
+    assert (
+        build_validation_url("ABCD-EFGH-JKLM", "city-a", city_slug="jiparana")
+        == "https://jiparana.afirmeplay.com.br/certificados/validar/ABCD-EFGH-JKLM"
+    )
+    # Sem slug disponível, mantém fallback com cityId na query
+    assert (
+        build_validation_url("ABCD-EFGH-JKLM", "city-a")
+        == "https://afirmeplay.com.br/certificados/validar/ABCD-EFGH-JKLM?cityId=city-a"
+    )
+    # Preserva porta em ambiente local
+    monkeypatch.setenv("FRONTEND_URL", "http://localhost:3000")
+    assert (
+        build_validation_url("ABCD-EFGH-JKLM", "city-a", city_slug="jaru")
+        == "http://jaru.localhost:3000/certificados/validar/ABCD-EFGH-JKLM"
+    )
 
 
 # ----------------------------------------------------------------------

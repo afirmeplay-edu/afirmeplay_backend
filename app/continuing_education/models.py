@@ -69,8 +69,16 @@ class ContinuingEducationFormation(db.Model):
         order_by="ContinuingEducationParticipant.created_at",
     )
 
-    def to_dict(self, city_info: dict | None = None, include_counts: bool = True) -> dict:
+    def to_dict(
+        self,
+        city_info: dict | None = None,
+        include_counts: bool = True,
+        created_by_name: str | None = None,
+    ) -> dict:
         total_minutes = sum(int(m.total_minutes or 0) for m in (self.meetings or []))
+        creator_name = created_by_name
+        if creator_name is None and self.creator is not None:
+            creator_name = self.creator.name
         payload = {
             "id": self.id,
             "municipalityId": self.municipality_id,
@@ -82,6 +90,7 @@ class ContinuingEducationFormation(db.Model):
             "secretaryRole": self.secretary_role,
             "trainerOrTeam": self.trainer_or_team,
             "createdBy": self.created_by,
+            "createdByName": creator_name,
             "createdAt": self.created_at.isoformat() if self.created_at else None,
             "updatedAt": self.updated_at.isoformat() if self.updated_at else None,
         }

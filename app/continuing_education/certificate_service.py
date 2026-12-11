@@ -41,6 +41,7 @@ from app.continuing_education.services import (
     ConflictError,
     NotFoundError,
     ValidationError,
+    _apply_formation_scope,
     _city_info,
     _extract_user_id,
     _get_formation_or_404,
@@ -153,9 +154,9 @@ def _formation_context(formation: ContinuingEducationFormation, city_id: str) ->
     }
 
 
-def _report_items_by_user(formation_id: str) -> Dict[str, Dict[str, Any]]:
+def _report_items_by_user(formation_id: str, user: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
     report = ContinuingEducationReportService.professionals_report(
-        formation_id, reference_date=_today_local()
+        formation_id, user, reference_date=_today_local()
     )
     return {str(item["userId"]): item for item in report.get("items", [])}
 
@@ -253,9 +254,9 @@ class CertificateService:
     # ------------------------------------------------------------------
 
     @staticmethod
-    def get_state(formation_id: str) -> Dict[str, Any]:
+    def get_state(formation_id: str, user: Dict[str, Any]) -> Dict[str, Any]:
         city_id = _require_city_id()
-        formation = _get_formation_or_404(formation_id, city_id=city_id)
+        formation = _get_formation_or_404(formation_id, city_id=city_id, user=user)
         files = _load_files(formation.id)
         fields = {side: _fields_of(files.get(side)) for side in SIDES}
         return {
@@ -279,7 +280,7 @@ class CertificateService:
     ) -> Dict[str, Any]:
         """Envia o arquivo de um lado. Trocar o arquivo limpa as posições daquele lado."""
         city_id = _require_city_id()
-        formation = _get_formation_or_404(formation_id, city_id=city_id)
+        formation = _get_formation_or_404(formation_id, city_id=city_id, user=user)
         if side not in SIDES:
             raise ValidationError("Lado do certificado inválido. Use 'front' ou 'back'.")
         try:
@@ -331,9 +332,9 @@ class CertificateService:
         return row.to_dict()
 
     @staticmethod
-    def get_file_content(formation_id: str, side: str) -> Tuple[bytes, str, str]:
+    def get_file_content(formation_id: str, side: str, user: Dict[str, Any]) -> Tuple[bytes, str, str]:
         city_id = _require_city_id()
-        _get_formation_or_404(formation_id, city_id=city_id)
+        _get_formation_or_404(formation_id, city_id=city_id, user=user)
         if side not in SIDES:
             raise ValidationError("Lado do certificado inválido. Use 'front' ou 'back'.")
         row = ContinuingEducationCertificateFile.query.filter_by(
@@ -345,9 +346,9 @@ class CertificateService:
         return data, _MIME_BY_KIND.get(row.source_kind, row.mime_type), row.original_filename
 
     @staticmethod
-    def delete_file(formation_id: str, side: str) -> Dict[str, Any]:
+    def delete_file(formation_id: str, side: str, user: Dict[str, Any]) -> Dict[str, Any]:
         city_id = _require_city_id()
-        _get_formation_or_404(formation_id, city_id=city_id)
+        _get_formation_or_404(formation_id, city_id=city_id, user=user)
         if side not in SIDES:
             raise ValidationError("Lado do certificado inválido. Use 'front' ou 'back'.")
         row = ContinuingEducationCertificateFile.query.filter_by(
@@ -359,16 +360,20 @@ class CertificateService:
         db.session.delete(row)
         db.session.commit()
         storage.delete_objects_best_effort([obj])
-        return CertificateService.get_state(formation_id)
+        return CertificateService.get_state(formation_id, user)
 
     @staticmethod
-    def save_fields(formation_id: str, payload: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    def save_fields(
+        formation_id: str,
+        user: Dict[str, Any],
+        payload: Optional[Dict[str, Any]],
+    ) -> Dict[str, Any]:
         """
         Recebe as posições desenhadas no frontend e salva. Só valida e grava: quem calcula a posição é o frontend.
         Lados ausentes no payload não são alterados.
         """
         city_id = _require_city_id()
-        formation = _get_formation_or_404(formation_id, city_id=city_id)
+        formation = _get_formation_or_404(formation_id, city_id=city_id, user=user)
         body = payload or {}
         raw = body.get("fields")
         if not isinstance(raw, dict):
@@ -382,12 +387,16 @@ class CertificateService:
                 continue  # sanitize_layout já garante lista vazia quando não há arquivo
             row.fields = side_fields
         db.session.commit()
-        return CertificateService.get_state(formation_id)
+        return CertificateService.get_state(formation_id, user)
 
     @staticmethod
-    def preview_pdf(formation_id: str, payload: Optional[Dict[str, Any]] = None) -> bytes:
+    def preview_pdf(
+        formation_id: str,
+        user: Dict[str, Any],
+        payload: Optional[Dict[str, Any]] = None,
+    ) -> bytes:
         city_id = _require_city_id()
-        formation = _get_formation_or_404(formation_id, city_id=city_id)
+        formation = _get_formation_or_404(formation_id, city_id=city_id, user=user)
         files = _load_files(formation.id)
         override = None
         if payload and payload.get("fields") is not None:
@@ -504,10 +513,10 @@ class CertificateService:
     @staticmethod
     def issue(formation_id: str, user_id: str, user: Dict[str, Any]) -> Dict[str, Any]:
         city_id = _require_city_id()
-        formation = _get_formation_or_404(formation_id, city_id=city_id)
+        formation = _get_formation_or_404(formation_id, city_id=city_id, user=user)
         actor_id = _extract_user_id(user)
         kit = _RenderKit(formation, city_id, require_ready=True)
-        items = _report_items_by_user(formation.id)
+        items = _report_items_by_user(formation.id, user)
         try:
             return CertificateService._issue_one(kit, formation, city_id, str(user_id), items, actor_id)
         except Exception:
@@ -517,7 +526,7 @@ class CertificateService:
     @staticmethod
     def issue_batch(formation_id: str, user_ids: List[str], user: Dict[str, Any]) -> Dict[str, Any]:
         city_id = _require_city_id()
-        formation = _get_formation_or_404(formation_id, city_id=city_id)
+        formation = _get_formation_or_404(formation_id, city_id=city_id, user=user)
         actor_id = _extract_user_id(user)
         unique_ids: List[str] = []
         for uid in user_ids or []:
@@ -530,7 +539,7 @@ class CertificateService:
             raise ValidationError(f"Máximo de {MAX_BATCH_SIZE} profissionais por lote.")
 
         kit = _RenderKit(formation, city_id, require_ready=True)
-        items = _report_items_by_user(formation.id)
+        items = _report_items_by_user(formation.id, user)
         issued: List[Dict[str, Any]] = []
         skipped: List[Dict[str, Any]] = []
         for uid in unique_ids:
@@ -562,6 +571,7 @@ class CertificateService:
 
     @staticmethod
     def list_certificates(
+        user: Dict[str, Any],
         *,
         search: Optional[str] = None,
         formation_id: Optional[str] = None,
@@ -574,6 +584,7 @@ class CertificateService:
             ContinuingEducationFormation,
             ContinuingEducationFormation.id == ContinuingEducationCertificate.formation_id,
         ).filter(ContinuingEducationFormation.municipality_id == city_id)
+        query = _apply_formation_scope(query, user)
         if formation_id:
             query = query.filter(ContinuingEducationCertificate.formation_id == str(formation_id))
         status_filter = (status or "all").strip().lower()
@@ -614,9 +625,9 @@ class CertificateService:
         return payload
 
     @staticmethod
-    def _get_certificate_or_404(certificate_id: str) -> ContinuingEducationCertificate:
+    def _get_certificate_or_404(certificate_id: str, user: Dict[str, Any]) -> ContinuingEducationCertificate:
         city_id = _require_city_id()
-        cert = (
+        query = (
             ContinuingEducationCertificate.query.join(
                 ContinuingEducationFormation,
                 ContinuingEducationFormation.id == ContinuingEducationCertificate.formation_id,
@@ -625,25 +636,26 @@ class CertificateService:
                 ContinuingEducationCertificate.id == str(certificate_id),
                 ContinuingEducationFormation.municipality_id == city_id,
             )
-            .first()
         )
+        query = _apply_formation_scope(query, user)
+        cert = query.first()
         if not cert:
             raise NotFoundError("Certificado não encontrado.")
         return cert
 
     @staticmethod
-    def get_certificate(certificate_id: str) -> Dict[str, Any]:
-        return CertificateService._serialize(CertificateService._get_certificate_or_404(certificate_id))
+    def get_certificate(certificate_id: str, user: Dict[str, Any]) -> Dict[str, Any]:
+        return CertificateService._serialize(CertificateService._get_certificate_or_404(certificate_id, user))
 
     @staticmethod
-    def get_certificate_pdf(certificate_id: str) -> Tuple[bytes, str]:
-        cert = CertificateService._get_certificate_or_404(certificate_id)
+    def get_certificate_pdf(certificate_id: str, user: Dict[str, Any]) -> Tuple[bytes, str]:
+        cert = CertificateService._get_certificate_or_404(certificate_id, user)
         data = storage.download_bytes(cert.minio_bucket, cert.minio_object_name)
         filename = f"certificado_{_slug(cert.participant_name)}_{cert.code}.pdf"
         return data, filename
 
     @staticmethod
-    def build_archive(certificate_ids: List[str]) -> Tuple[bytes, str]:
+    def build_archive(certificate_ids: List[str], user: Dict[str, Any]) -> Tuple[bytes, str]:
         ids: List[str] = []
         for cid in certificate_ids or []:
             value = str(cid).strip()
@@ -658,7 +670,7 @@ class CertificateService:
         used_names = set()
         with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
             for cid in ids:
-                cert = CertificateService._get_certificate_or_404(cid)
+                cert = CertificateService._get_certificate_or_404(cid, user)
                 data = storage.download_bytes(cert.minio_bucket, cert.minio_object_name)
                 name = f"certificado_{_slug(cert.participant_name)}_{cert.code}.pdf"
                 if name in used_names:
@@ -670,7 +682,7 @@ class CertificateService:
 
     @staticmethod
     def revoke(certificate_id: str, reason: Any, user: Dict[str, Any]) -> Dict[str, Any]:
-        cert = CertificateService._get_certificate_or_404(certificate_id)
+        cert = CertificateService._get_certificate_or_404(certificate_id, user)
         actor_id = _extract_user_id(user)
         text = str(reason or "").strip()
         if len(text) < MIN_REVOCATION_REASON_LENGTH:

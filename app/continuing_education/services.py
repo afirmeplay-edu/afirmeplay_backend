@@ -41,6 +41,9 @@ ROLE_LABELS = {
     "coordenador": "Coordenador(a)",
 }
 
+CITY_SCOPE_ROLES = frozenset({"admin", "tecadm"})
+OWNER_SCOPE_ROLES = frozenset({"professor", "diretor", "coordenador"})
+
 
 class ValidationError(ValueError):
     """Erro de validação de dados (HTTP 400)."""
@@ -108,6 +111,32 @@ def _extract_user_role(user_or_dict: Any) -> str:
     return str(role or "").lower()
 
 
+def _is_city_scope_role(user: Any) -> bool:
+    """Retorna True para papéis com escopo de cidade (admin, tecadm) e False para escopo de dono."""
+    return _extract_user_role(user) in CITY_SCOPE_ROLES
+
+
+def _owner_filter_user_id(user: Dict[str, Any]) -> Optional[str]:
+    """
+    Retorna None quando o usuário tem escopo de cidade (admin, tecadm).
+    Para papéis de dono (professor, diretor, coordenador) — e fail-closed para qualquer
+    outro papel — retorna o user_id que deve coincidir com created_by.
+    """
+    if user is None:
+        raise ValidationError("Usuário autenticado inválido.")
+    if _is_city_scope_role(user):
+        return None
+    return _extract_user_id(user)
+
+
+def _apply_formation_scope(query, user: Dict[str, Any]):
+    """Aplica filtro de created_by na query de formações quando o papel for de dono."""
+    owner_uid = _owner_filter_user_id(user)
+    if owner_uid is not None:
+        query = query.filter(ContinuingEducationFormation.created_by == owner_uid)
+    return query
+
+
 def _parse_int(value: Any, field_name: str, *, min_val: Optional[int] = None, max_val: Optional[int] = None) -> int:
     if value is None or value == "":
         raise ValidationError(f"O campo '{field_name}' é obrigatório.")
@@ -167,19 +196,30 @@ def _clean_optional_str(value: Any, field_name: str, max_len: int = 255) -> Opti
     return text
 
 
-def _get_formation_or_404(formation_id: str, city_id: Optional[str] = None) -> ContinuingEducationFormation:
+def _get_formation_or_404(
+    formation_id: str,
+    city_id: Optional[str] = None,
+    user: Optional[Dict[str, Any]] = None,
+) -> ContinuingEducationFormation:
     cid = city_id or _require_city_id()
-    formation = ContinuingEducationFormation.query.filter_by(
+    query = ContinuingEducationFormation.query.filter_by(
         id=str(formation_id),
         municipality_id=cid,
-    ).first()
+    )
+    query = _apply_formation_scope(query, user)
+    formation = query.first()
     if not formation:
         raise NotFoundError("Formação não encontrada.")
     return formation
 
 
-def _get_meeting_or_404(formation_id: str, meeting_id: str, city_id: Optional[str] = None) -> Tuple[ContinuingEducationFormation, ContinuingEducationMeeting]:
-    formation = _get_formation_or_404(formation_id, city_id=city_id)
+def _get_meeting_or_404(
+    formation_id: str,
+    meeting_id: str,
+    city_id: Optional[str] = None,
+    user: Optional[Dict[str, Any]] = None,
+) -> Tuple[ContinuingEducationFormation, ContinuingEducationMeeting]:
+    formation = _get_formation_or_404(formation_id, city_id=city_id, user=user)
     meeting = ContinuingEducationMeeting.query.filter_by(
         id=str(meeting_id),
         formation_id=formation.id,
@@ -324,20 +364,31 @@ class ContinuingEducationService:
     # ------------------------------------------------------------------
 
     @staticmethod
-    def list_formations() -> List[Dict[str, Any]]:
+    def list_formations(user: Dict[str, Any]) -> List[Dict[str, Any]]:
         city_id = _require_city_id()
         city_payload = _city_info(city_id)
-        formations = (
-            ContinuingEducationFormation.query.filter_by(municipality_id=city_id)
-            .order_by(ContinuingEducationFormation.created_at.desc())
-            .all()
+        query = ContinuingEducationFormation.query.filter_by(municipality_id=city_id)
+        query = _apply_formation_scope(query, user)
+        formations = query.order_by(ContinuingEducationFormation.created_at.desc()).all()
+        creator_ids = list({str(f.created_by) for f in formations if f.created_by})
+        creator_names = (
+            {str(u.id): u.name for u in User.query.filter(User.id.in_(creator_ids)).all()}
+            if creator_ids
+            else {}
         )
-        return [f.to_dict(city_info=city_payload, include_counts=True) for f in formations]
+        return [
+            f.to_dict(
+                city_info=city_payload,
+                include_counts=True,
+                created_by_name=creator_names.get(str(f.created_by)),
+            )
+            for f in formations
+        ]
 
     @staticmethod
-    def get_formation(formation_id: str) -> Dict[str, Any]:
+    def get_formation(formation_id: str, user: Dict[str, Any]) -> Dict[str, Any]:
         city_id = _require_city_id()
-        formation = _get_formation_or_404(formation_id, city_id=city_id)
+        formation = _get_formation_or_404(formation_id, city_id=city_id, user=user)
         return formation.to_dict(city_info=_city_info(city_id), include_counts=True)
 
     @staticmethod
@@ -423,7 +474,7 @@ class ContinuingEducationService:
         city_id = _require_city_id()
         actor_uid = _extract_user_id(user)
         actor_role = _extract_user_role(user)
-        formation = _get_formation_or_404(formation_id, city_id=city_id)
+        formation = _get_formation_or_404(formation_id, city_id=city_id, user=user)
 
         calendar_dirty = False
         if _has_any(data, "title", "theme"):
@@ -467,9 +518,9 @@ class ContinuingEducationService:
         return formation.to_dict(city_info=_city_info(city_id), include_counts=True)
 
     @staticmethod
-    def delete_formation(formation_id: str) -> None:
+    def delete_formation(formation_id: str, user: Dict[str, Any]) -> None:
         city_id = _require_city_id()
-        formation = _get_formation_or_404(formation_id, city_id=city_id)
+        formation = _get_formation_or_404(formation_id, city_id=city_id, user=user)
 
         certificate_count = ContinuingEducationCertificate.query.filter_by(
             formation_id=formation.id
@@ -510,9 +561,9 @@ class ContinuingEducationService:
         delete_objects_best_effort(file_objects)
 
     @staticmethod
-    def get_dashboard(formation_id: str) -> Dict[str, Any]:
+    def get_dashboard(formation_id: str, user: Dict[str, Any]) -> Dict[str, Any]:
         city_id = _require_city_id()
-        formation = _get_formation_or_404(formation_id, city_id=city_id)
+        formation = _get_formation_or_404(formation_id, city_id=city_id, user=user)
 
         meetings = (
             ContinuingEducationMeeting.query.filter_by(formation_id=formation.id)
@@ -605,9 +656,9 @@ class ContinuingEducationService:
     # ------------------------------------------------------------------
 
     @staticmethod
-    def list_meetings(formation_id: str) -> List[Dict[str, Any]]:
+    def list_meetings(formation_id: str, user: Dict[str, Any]) -> List[Dict[str, Any]]:
         city_id = _require_city_id()
-        formation = _get_formation_or_404(formation_id, city_id=city_id)
+        formation = _get_formation_or_404(formation_id, city_id=city_id, user=user)
 
         meetings = (
             ContinuingEducationMeeting.query.filter_by(formation_id=formation.id)
@@ -647,7 +698,7 @@ class ContinuingEducationService:
         city_id = _require_city_id()
         actor_uid = _extract_user_id(user)
         actor_role = _extract_user_role(user)
-        formation = _get_formation_or_404(formation_id, city_id=city_id)
+        formation = _get_formation_or_404(formation_id, city_id=city_id, user=user)
 
         meeting_date = _parse_date(_pick(data, "meetingDate", "meeting_date", "date"), "meetingDate")
         topic = _clean_optional_str(_pick(data, "topic", "theme"), "topic")
@@ -693,7 +744,7 @@ class ContinuingEducationService:
         city_id = _require_city_id()
         actor_uid = _extract_user_id(user)
         actor_role = _extract_user_role(user)
-        formation, meeting = _get_meeting_or_404(formation_id, meeting_id, city_id=city_id)
+        formation, meeting = _get_meeting_or_404(formation_id, meeting_id, city_id=city_id, user=user)
 
         if _has_any(data, "meetingDate", "meeting_date", "date"):
             meeting.meeting_date = _parse_date(
@@ -744,9 +795,9 @@ class ContinuingEducationService:
         )
 
     @staticmethod
-    def delete_meeting(formation_id: str, meeting_id: str) -> None:
+    def delete_meeting(formation_id: str, meeting_id: str, user: Dict[str, Any]) -> None:
         city_id = _require_city_id()
-        _, meeting = _get_meeting_or_404(formation_id, meeting_id, city_id=city_id)
+        _, meeting = _get_meeting_or_404(formation_id, meeting_id, city_id=city_id, user=user)
 
         recorded_count = ContinuingEducationAttendance.query.filter(
             ContinuingEducationAttendance.meeting_id == meeting.id,
@@ -769,12 +820,13 @@ class ContinuingEducationService:
     @staticmethod
     def list_professionals(
         formation_id: str,
+        user: Dict[str, Any],
         *,
         search: Optional[str] = None,
         status: str = "all",
     ) -> Dict[str, Any]:
         city_id = _require_city_id()
-        formation = _get_formation_or_404(formation_id, city_id=city_id)
+        formation = _get_formation_or_404(formation_id, city_id=city_id, user=user)
 
         status_norm = (status or "all").strip().lower()
         if status_norm not in ("all", "linked", "unlinked"):
@@ -861,7 +913,7 @@ class ContinuingEducationService:
         city_id = _require_city_id()
         actor_uid = _extract_user_id(user)
         actor_role = _extract_user_role(user)
-        formation = _get_formation_or_404(formation_id, city_id=city_id)
+        formation = _get_formation_or_404(formation_id, city_id=city_id, user=user)
 
         eligible = _collect_municipality_professionals(city_id)
         requested_uids = []
@@ -932,6 +984,7 @@ class ContinuingEducationService:
         status = _pick(data, "status", default="unlinked")
         listing = ContinuingEducationService.list_professionals(
             formation_id,
+            user,
             search=search,
             status=status,
         )
@@ -955,7 +1008,7 @@ class ContinuingEducationService:
         city_id = _require_city_id()
         actor_uid = _extract_user_id(user)
         actor_role = _extract_user_role(user)
-        formation = _get_formation_or_404(formation_id, city_id=city_id)
+        formation = _get_formation_or_404(formation_id, city_id=city_id, user=user)
 
         participant = ContinuingEducationParticipant.query.filter_by(
             formation_id=formation.id,
@@ -1030,12 +1083,13 @@ class ContinuingEducationService:
     def get_meeting_attendance(
         formation_id: str,
         meeting_id: str,
+        user: Dict[str, Any],
         *,
         status: Optional[str] = None,
         search: Optional[str] = None,
     ) -> Dict[str, Any]:
         city_id = _require_city_id()
-        formation, meeting = _get_meeting_or_404(formation_id, meeting_id, city_id=city_id)
+        formation, meeting = _get_meeting_or_404(formation_id, meeting_id, city_id=city_id, user=user)
 
         status_filter = (status or "all").strip().lower()
         if status_filter != "all" and status_filter not in VALID_ATTENDANCE_STATUSES:
@@ -1125,7 +1179,7 @@ class ContinuingEducationService:
 
         city_id = _require_city_id()
         actor_uid = _extract_user_id(user)
-        formation, meeting = _get_meeting_or_404(formation_id, meeting_id, city_id=city_id)
+        formation, meeting = _get_meeting_or_404(formation_id, meeting_id, city_id=city_id, user=user)
 
         participant = ContinuingEducationParticipant.query.filter_by(
             formation_id=formation.id,
@@ -1194,7 +1248,7 @@ class ContinuingEducationService:
 
         city_id = _require_city_id()
         actor_uid = _extract_user_id(user)
-        formation, meeting = _get_meeting_or_404(formation_id, meeting_id, city_id=city_id)
+        formation, meeting = _get_meeting_or_404(formation_id, meeting_id, city_id=city_id, user=user)
 
         target_status = str(_pick(data, "status") or "").strip().lower()
         if target_status not in ("presente", "falta"):
@@ -1211,6 +1265,7 @@ class ContinuingEducationService:
         current_view = ContinuingEducationService.get_meeting_attendance(
             formation.id,
             meeting.id,
+            user,
             status=current_status_filter,
             search=search,
         )
@@ -1262,12 +1317,13 @@ class ContinuingEducationService:
     def get_attendance_sheet(formation_id: str, meeting_id: str, user: Dict[str, Any]) -> Dict[str, Any]:
         """Retorna payload JSON estruturado para impressão da lista de presença (Card 3.2)."""
         city_id = _require_city_id()
-        formation, meeting = _get_meeting_or_404(formation_id, meeting_id, city_id=city_id)
+        formation, meeting = _get_meeting_or_404(formation_id, meeting_id, city_id=city_id, user=user)
         city_payload = _city_info(city_id)
 
         attendance_data = ContinuingEducationService.get_meeting_attendance(
             formation.id,
             meeting.id,
+            user,
             status="all",
         )
         rows = []

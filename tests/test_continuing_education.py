@@ -232,9 +232,9 @@ def test_full_continuing_education_flow_and_calendar_sync(ce_app):
             "app.continuing_education.services.get_current_tenant_context",
             return_value=_tenant_ctx("city-b"),
         ):
-            assert ContinuingEducationService.list_formations() == []
+            assert ContinuingEducationService.list_formations(actor) == []
             with pytest.raises(NotFoundError):
-                ContinuingEducationService.get_formation(formation_id)
+                ContinuingEducationService.get_formation(formation_id, actor)
 
         # 3. Cadastrar 2º encontro em data anterior para validar ordem cronológica
         m2 = ContinuingEducationService.create_meeting(
@@ -247,18 +247,18 @@ def test_full_continuing_education_flow_and_calendar_sync(ce_app):
                 "workloadMinutes": 0,
             },
         )
-        meetings = ContinuingEducationService.list_meetings(formation_id)
+        meetings = ContinuingEducationService.list_meetings(formation_id, actor)
         assert [m["id"] for m in meetings] == [m2["id"], first_meeting_id]
 
         # 4. Listagem de profissionais vinculáveis (somente professor/diretor/coordenador do city-a)
-        profs = ContinuingEducationService.list_professionals(formation_id, status="all")
+        profs = ContinuingEducationService.list_professionals(formation_id, actor, status="all")
         prof_ids = {p["userId"] for p in profs["items"]}
         assert prof_ids == {"user-prof-1", "user-dir-1", "user-coord-1"}
         assert "user-dir-other" not in prof_ids
         assert "user-aluno-1" not in prof_ids
 
         # Busca por nome
-        filtered = ContinuingEducationService.list_professionals(formation_id, search="bruno")
+        filtered = ContinuingEducationService.list_professionals(formation_id, actor, search="bruno")
         assert [p["userId"] for p in filtered["items"]] == ["user-dir-1"]
 
         # 5. Vincular em lote ("vincular todos os visíveis")
@@ -318,16 +318,16 @@ def test_full_continuing_education_flow_and_calendar_sync(ce_app):
 
         # 7. Bloquear exclusão de encontro com chamada registrada
         with pytest.raises(ConflictError) as exc_info:
-            ContinuingEducationService.delete_meeting(formation_id, first_meeting_id)
+            ContinuingEducationService.delete_meeting(formation_id, first_meeting_id, actor)
         assert exc_info.value.payload["hasAttendance"] is True
 
         # Encontro sem chamada pode ser excluído e remove o CalendarEvent associado
         m2_cal_id = m2["calendarEventId"]
-        ContinuingEducationService.delete_meeting(formation_id, m2["id"])
+        ContinuingEducationService.delete_meeting(formation_id, m2["id"], actor)
         assert CalendarEvent.query.get(m2_cal_id) is None
 
         # 8. Painel (home) da formação
-        dashboard = ContinuingEducationService.get_dashboard(formation_id)
+        dashboard = ContinuingEducationService.get_dashboard(formation_id, actor)
         ind = dashboard["indicators"]
         assert ind["callsCompleted"] == 1
         assert ind["totalMeetings"] == 1
@@ -376,3 +376,291 @@ def test_full_continuing_education_flow_and_calendar_sync(ce_app):
             ).all()
         }
         assert remaining_cal_uids == {"user-dir-1", "user-coord-1"}
+
+
+def _formation_payload(title: str, meeting_date: str = "2026-05-10"):
+    return {
+        "title": title,
+        "institution": "SEMED Limoeiro",
+        "minAttendancePercent": 75,
+        "trainerOrTeam": "Equipe Pedagógica",
+        "firstMeeting": {
+            "meetingDate": meeting_date,
+            "topic": f"Encontro inicial - {title}",
+            "workloadHours": 2,
+            "workloadMinutes": 0,
+        },
+    }
+
+
+def test_owner_scope_isolation_and_city_scope_roles(ce_app):
+    _seed_municipality_data()
+    db.session.add_all(
+        [
+            User(
+                id="user-prof-2",
+                name="Carlos Professor B",
+                email="carlos@escola.gov.br",
+                role=RoleEnum.PROFESSOR,
+                city_id="city-a",
+            ),
+            User(
+                id="user-super-admin",
+                name="Super Admin",
+                email="super@afirme.com.br",
+                role=RoleEnum.ADMIN,
+                city_id=None,
+            ),
+        ]
+    )
+    db.session.commit()
+
+    prof_a = {"id": "user-prof-1", "role": "professor"}
+    prof_b = {"id": "user-prof-2", "role": "professor"}
+    diretor = {"id": "user-dir-1", "role": "diretor"}
+    coordenador = {"id": "user-coord-1", "role": "coordenador"}
+    tecadm = {"id": "user-admin", "role": "tecadm"}
+    admin = {"id": "user-super-admin", "role": "admin"}
+    dir_city_b = {"id": "user-dir-other", "role": "diretor"}
+
+    with patch(
+        "app.continuing_education.services.get_current_tenant_context",
+        return_value=_tenant_ctx("city-a"),
+    ):
+        f_prof_a = ContinuingEducationService.create_formation(prof_a, _formation_payload("Formação Prof A"))
+        f_prof_b = ContinuingEducationService.create_formation(prof_b, _formation_payload("Formação Prof B"))
+        f_dir = ContinuingEducationService.create_formation(diretor, _formation_payload("Formação Diretor"))
+        f_coord = ContinuingEducationService.create_formation(coordenador, _formation_payload("Formação Coord"))
+
+        # createdByName preenchido no to_dict
+        assert f_prof_a["createdBy"] == "user-prof-1"
+        assert f_prof_a["createdByName"] == "Ana Paula Professora"
+        assert f_dir["createdByName"] == "Bruno Diretor"
+
+    # Formação na cidade B
+    with patch(
+        "app.continuing_education.services.get_current_tenant_context",
+        return_value=_tenant_ctx("city-b"),
+    ):
+        f_city_b = ContinuingEducationService.create_formation(
+            dir_city_b, _formation_payload("Formação Cidade B")
+        )
+
+    with patch(
+        "app.continuing_education.services.get_current_tenant_context",
+        return_value=_tenant_ctx("city-a"),
+    ):
+        # Escopo do dono: cada papel de dono lista somente as formações que criou
+        list_prof_a = ContinuingEducationService.list_formations(prof_a)
+        assert [f["id"] for f in list_prof_a] == [f_prof_a["id"]]
+        assert list_prof_a[0]["createdByName"] == "Ana Paula Professora"
+
+        assert [f["id"] for f in ContinuingEducationService.list_formations(prof_b)] == [f_prof_b["id"]]
+        assert [f["id"] for f in ContinuingEducationService.list_formations(diretor)] == [f_dir["id"]]
+        assert [f["id"] for f in ContinuingEducationService.list_formations(coordenador)] == [f_coord["id"]]
+
+        # Escopo de cidade: tecadm e admin veem todas da cidade A, mas nunca a da cidade B
+        expected_city_a_ids = {f_prof_a["id"], f_prof_b["id"], f_dir["id"], f_coord["id"]}
+        tecadm_list = ContinuingEducationService.list_formations(tecadm)
+        assert {f["id"] for f in tecadm_list} == expected_city_a_ids
+        assert f_city_b["id"] not in {f["id"] for f in tecadm_list}
+        assert {f["createdByName"] for f in tecadm_list} == {
+            "Ana Paula Professora",
+            "Carlos Professor B",
+            "Bruno Diretor",
+            "Carla Coordenadora",
+        }
+
+        admin_list = ContinuingEducationService.list_formations(admin)
+        assert {f["id"] for f in admin_list} == expected_city_a_ids
+
+        # Professor A opera completamente a própria formação
+        fid_a = f_prof_a["id"]
+        m_a = f_prof_a["firstMeeting"]["id"]
+        updated_a = ContinuingEducationService.update_formation(fid_a, prof_a, {"title": "Formação Prof A Editada"})
+        assert updated_a["title"] == "Formação Prof A Editada"
+        assert ContinuingEducationService.get_formation(fid_a, prof_a)["title"] == "Formação Prof A Editada"
+        assert ContinuingEducationService.get_dashboard(fid_a, prof_a)["formation"]["id"] == fid_a
+        m_extra = ContinuingEducationService.create_meeting(
+            fid_a,
+            prof_a,
+            {"meetingDate": "2026-05-12", "topic": "Extra", "workloadHours": 1, "workloadMinutes": 0},
+        )
+        assert len(ContinuingEducationService.list_meetings(fid_a, prof_a)) == 2
+        ContinuingEducationService.update_meeting(fid_a, m_extra["id"], prof_a, {"topic": "Extra Editado"})
+        ContinuingEducationService.delete_meeting(fid_a, m_extra["id"], prof_a)
+        ContinuingEducationService.link_participants(fid_a, prof_a, ["user-prof-1"])
+        ContinuingEducationService.set_attendance(fid_a, m_a, "user-prof-1", prof_a, {"status": "presente"})
+        assert len(ContinuingEducationService.get_meeting_attendance(fid_a, m_a, prof_a)["items"]) == 1
+        assert ContinuingEducationService.get_attendance_sheet(fid_a, m_a, prof_a)["totalParticipants"] == 1
+
+        # Professor A NÃO pode acessar nem operar formação de outro usuário (ex.: Diretor) na mesma cidade
+        fid_dir = f_dir["id"]
+        m_dir = f_dir["firstMeeting"]["id"]
+        for fn in [
+            lambda: ContinuingEducationService.get_formation(fid_dir, prof_a),
+            lambda: ContinuingEducationService.update_formation(fid_dir, prof_a, {"title": "Hack"}),
+            lambda: ContinuingEducationService.delete_formation(fid_dir, prof_a),
+            lambda: ContinuingEducationService.get_dashboard(fid_dir, prof_a),
+            lambda: ContinuingEducationService.list_meetings(fid_dir, prof_a),
+            lambda: ContinuingEducationService.create_meeting(
+                fid_dir, prof_a, {"meetingDate": "2026-05-20", "workloadHours": 1}
+            ),
+            lambda: ContinuingEducationService.update_meeting(fid_dir, m_dir, prof_a, {"topic": "Hack"}),
+            lambda: ContinuingEducationService.delete_meeting(fid_dir, m_dir, prof_a),
+            lambda: ContinuingEducationService.list_professionals(fid_dir, prof_a),
+            lambda: ContinuingEducationService.link_participants(fid_dir, prof_a, ["user-prof-1"]),
+            lambda: ContinuingEducationService.link_participants_batch(fid_dir, prof_a, {"status": "unlinked"}),
+            lambda: ContinuingEducationService.unlink_participant(fid_dir, "user-prof-1", prof_a),
+            lambda: ContinuingEducationService.get_meeting_attendance(fid_dir, m_dir, prof_a),
+            lambda: ContinuingEducationService.set_attendance(
+                fid_dir, m_dir, "user-prof-1", prof_a, {"status": "presente"}
+            ),
+            lambda: ContinuingEducationService.batch_set_attendance(
+                fid_dir, m_dir, prof_a, {"status": "presente"}
+            ),
+            lambda: ContinuingEducationService.get_attendance_sheet(fid_dir, m_dir, prof_a),
+        ]:
+            with pytest.raises(NotFoundError) as exc_info:
+                fn()
+            assert str(exc_info.value) == "Formação não encontrada."
+
+        # Diretor e coordenador também não acessam formação de outro usuário
+        for other_actor in (diretor, coordenador):
+            with pytest.raises(NotFoundError) as exc_info:
+                ContinuingEducationService.get_formation(fid_a, other_actor)
+            assert str(exc_info.value) == "Formação não encontrada."
+
+        # tecadm e admin conseguem acessar e excluir formação de outro usuário na cidade A
+        assert ContinuingEducationService.get_formation(fid_dir, tecadm)["id"] == fid_dir
+        assert ContinuingEducationService.get_formation(fid_dir, admin)["id"] == fid_dir
+        # Professor A exclui formação sem chamada que ele próprio criou
+        f_prof_a_deletable = ContinuingEducationService.create_formation(
+            prof_a, _formation_payload("Deletável Prof A")
+        )
+        ContinuingEducationService.delete_formation(f_prof_a_deletable["id"], prof_a)
+        with pytest.raises(NotFoundError):
+            ContinuingEducationService.get_formation(f_prof_a_deletable["id"], prof_a)
+
+
+def test_http_routes_isolation_and_role_guards(ce_app):
+    from flask import g
+    from flask_jwt_extended import JWTManager, create_access_token
+    import jwt as pyjwt
+    from app.continuing_education.certificate_routes import certificate_bp
+    from app.continuing_education.routes import bp
+
+    ce_app.config["JWT_SECRET_KEY"] = "test-secret-key"
+    JWTManager(ce_app)
+    ce_app.register_blueprint(bp)
+    ce_app.register_blueprint(certificate_bp)
+
+    _seed_municipality_data()
+    db.session.add(
+        User(
+            id="user-super-admin",
+            name="Super Admin",
+            email="super@afirme.com.br",
+            role=RoleEnum.ADMIN,
+            city_id=None,
+        )
+    )
+    db.session.commit()
+
+    def _headers_for(user_id: str) -> dict:
+        token = create_access_token(identity=user_id)
+        return {"Authorization": f"Bearer {token}"}
+
+    # Criar formação como Diretor na cidade A
+    diretor = {"id": "user-dir-1", "role": "diretor"}
+    with patch(
+        "app.continuing_education.services.get_current_tenant_context",
+        return_value=_tenant_ctx("city-a"),
+    ):
+        f_dir = ContinuingEducationService.create_formation(diretor, _formation_payload("Formação Diretor HTTP"))
+        fid = f_dir["id"]
+        mid = f_dir["firstMeeting"]["id"]
+
+    active_ctx = {"value": SimpleNamespace(city_id="city-a", has_tenant_context=True, is_admin=False, user_id="u", user_role="professor", schema="city_city-a")}
+
+    @ce_app.before_request
+    def _inject_tenant_ctx():
+        g.tenant_context = active_ctx["value"]
+
+    client = ce_app.test_client()
+
+    with patch("app.decorators.role_required.SECRET_KEY", "test-secret-key"):
+        # 1. Professor A acessando formação do Diretor recebe 404 em todas as rotas/sub-rotas
+        prof_headers = _headers_for("user-prof-1")
+        checks = [
+            ("GET", f"/continuing-education/formations/{fid}", None),
+            ("PATCH", f"/continuing-education/formations/{fid}", {"title": "Hack"}),
+            ("DELETE", f"/continuing-education/formations/{fid}", None),
+            ("GET", f"/continuing-education/formations/{fid}/dashboard", None),
+            ("GET", f"/continuing-education/formations/{fid}/meetings", None),
+            ("POST", f"/continuing-education/formations/{fid}/meetings", {"meetingDate": "2026-06-01", "workloadHours": 1}),
+            ("PATCH", f"/continuing-education/formations/{fid}/meetings/{mid}", {"topic": "Hack"}),
+            ("DELETE", f"/continuing-education/formations/{fid}/meetings/{mid}", None),
+            ("GET", f"/continuing-education/formations/{fid}/professionals", None),
+            ("POST", f"/continuing-education/formations/{fid}/participants", {"userIds": ["user-prof-1"]}),
+            ("POST", f"/continuing-education/formations/{fid}/participants/batch", {"status": "unlinked"}),
+            ("DELETE", f"/continuing-education/formations/{fid}/participants/user-prof-1", None),
+            ("GET", f"/continuing-education/formations/{fid}/meetings/{mid}/attendance", None),
+            ("PUT", f"/continuing-education/formations/{fid}/meetings/{mid}/attendance/user-prof-1", {"status": "presente"}),
+            ("POST", f"/continuing-education/formations/{fid}/meetings/{mid}/attendance/batch", {"status": "presente"}),
+            ("GET", f"/continuing-education/formations/{fid}/meetings/{mid}/attendance-sheet", None),
+            ("GET", f"/continuing-education/formations/{fid}/reports/professionals", None),
+            ("GET", f"/continuing-education/formations/{fid}/reports/meetings", None),
+            ("GET", f"/continuing-education/formations/{fid}/reports/print", None),
+            ("GET", f"/continuing-education/formations/{fid}/reports/export.xlsx", None),
+            ("GET", f"/continuing-education/formations/{fid}/certificate", None),
+            ("GET", f"/continuing-education/formations/{fid}/certificate/files/front/content", None),
+            ("DELETE", f"/continuing-education/formations/{fid}/certificate/files/front", None),
+            ("PUT", f"/continuing-education/formations/{fid}/certificate/fields", {"fields": {"front": []}}),
+            ("POST", f"/continuing-education/formations/{fid}/certificate/preview", {}),
+            ("POST", f"/continuing-education/formations/{fid}/certificates", {"userId": "user-prof-1"}),
+            ("POST", f"/continuing-education/formations/{fid}/certificates/batch", {"userIds": ["user-prof-1"]}),
+        ]
+        for method, url, body in checks:
+            resp = client.open(url, method=method, headers=prof_headers, json=body)
+            assert resp.status_code == 404, f"{method} {url} retornou {resp.status_code}: {resp.get_data(as_text=True)}"
+            assert resp.get_json()["erro"] == "Formação não encontrada."
+
+        # 2. Admin COM contexto da cidade A vê todas as formações da cidade A
+        active_ctx["value"] = SimpleNamespace(
+            city_id="city-a",
+            has_tenant_context=True,
+            is_admin=True,
+            user_id="user-super-admin",
+            user_role="admin",
+            schema="city_city-a",
+        )
+        admin_headers = _headers_for("user-super-admin")
+        resp_admin_ok = client.get("/continuing-education/formations", headers=admin_headers)
+        assert resp_admin_ok.status_code == 200
+        assert [f["id"] for f in resp_admin_ok.get_json()["data"]] == [fid]
+
+        # 3. Admin SEM contexto de cidade continua recebendo 403 pelo requires_city_context
+        active_ctx["value"] = SimpleNamespace(
+            city_id=None,
+            has_tenant_context=False,
+            is_admin=True,
+            user_id="user-super-admin",
+            user_role="admin",
+            schema="public",
+        )
+        resp_admin_no_city = client.get("/continuing-education/formations", headers=admin_headers)
+        assert resp_admin_no_city.status_code == 403
+
+        # 4. Aluno continua recebendo 403 pelo role_required
+        active_ctx["value"] = SimpleNamespace(
+            city_id="city-a",
+            has_tenant_context=True,
+            is_admin=False,
+            user_id="user-aluno-1",
+            user_role="aluno",
+            schema="city_city-a",
+        )
+        aluno_headers = _headers_for("user-aluno-1")
+        resp_aluno = client.get("/continuing-education/formations", headers=aluno_headers)
+        assert resp_aluno.status_code == 403

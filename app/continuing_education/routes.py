@@ -55,8 +55,11 @@ def _handle_service_error(exc: Exception, fallback_msg: str):
 @requires_city_context
 @role_required(*_ALLOWED_ROLES)
 def list_formations():
+    user = get_current_user_from_token()
+    if not user:
+        return jsonify({"erro": "Usuário não encontrado"}), 404
     try:
-        items = ContinuingEducationService.list_formations()
+        items = ContinuingEducationService.list_formations(user)
         return jsonify({"data": items}), 200
     except Exception as exc:
         return _handle_service_error(exc, "Erro ao listar formações continuadas")
@@ -83,8 +86,11 @@ def create_formation():
 @requires_city_context
 @role_required(*_ALLOWED_ROLES)
 def get_formation(formation_id: str):
+    user = get_current_user_from_token()
+    if not user:
+        return jsonify({"erro": "Usuário não encontrado"}), 404
     try:
-        result = ContinuingEducationService.get_formation(formation_id)
+        result = ContinuingEducationService.get_formation(formation_id, user)
         return jsonify(result), 200
     except Exception as exc:
         return _handle_service_error(exc, "Erro ao buscar formação continuada")
@@ -111,8 +117,11 @@ def update_formation(formation_id: str):
 @requires_city_context
 @role_required(*_ALLOWED_ROLES)
 def delete_formation(formation_id: str):
+    user = get_current_user_from_token()
+    if not user:
+        return jsonify({"erro": "Usuário não encontrado"}), 404
     try:
-        ContinuingEducationService.delete_formation(formation_id)
+        ContinuingEducationService.delete_formation(formation_id, user)
         return jsonify({"deleted": True}), 200
     except Exception as exc:
         return _handle_service_error(exc, "Erro ao excluir formação continuada")
@@ -123,8 +132,11 @@ def delete_formation(formation_id: str):
 @requires_city_context
 @role_required(*_ALLOWED_ROLES)
 def get_formation_dashboard(formation_id: str):
+    user = get_current_user_from_token()
+    if not user:
+        return jsonify({"erro": "Usuário não encontrado"}), 404
     try:
-        result = ContinuingEducationService.get_dashboard(formation_id)
+        result = ContinuingEducationService.get_dashboard(formation_id, user)
         return jsonify(result), 200
     except Exception as exc:
         return _handle_service_error(exc, "Erro ao carregar painel da formação")
@@ -140,8 +152,11 @@ def get_formation_dashboard(formation_id: str):
 @requires_city_context
 @role_required(*_ALLOWED_ROLES)
 def list_meetings(formation_id: str):
+    user = get_current_user_from_token()
+    if not user:
+        return jsonify({"erro": "Usuário não encontrado"}), 404
     try:
-        items = ContinuingEducationService.list_meetings(formation_id)
+        items = ContinuingEducationService.list_meetings(formation_id, user)
         return jsonify({"data": items}), 200
     except Exception as exc:
         return _handle_service_error(exc, "Erro ao listar encontros da formação")
@@ -184,8 +199,11 @@ def update_meeting(formation_id: str, meeting_id: str):
 @requires_city_context
 @role_required(*_ALLOWED_ROLES)
 def delete_meeting(formation_id: str, meeting_id: str):
+    user = get_current_user_from_token()
+    if not user:
+        return jsonify({"erro": "Usuário não encontrado"}), 404
     try:
-        ContinuingEducationService.delete_meeting(formation_id, meeting_id)
+        ContinuingEducationService.delete_meeting(formation_id, meeting_id, user)
         return jsonify({"deleted": True}), 200
     except Exception as exc:
         return _handle_service_error(exc, "Erro ao excluir encontro da formação")
@@ -201,11 +219,15 @@ def delete_meeting(formation_id: str, meeting_id: str):
 @requires_city_context
 @role_required(*_ALLOWED_ROLES)
 def list_professionals(formation_id: str):
+    user = get_current_user_from_token()
+    if not user:
+        return jsonify({"erro": "Usuário não encontrado"}), 404
     search = request.args.get("search")
     status = request.args.get("status", "all")
     try:
         result = ContinuingEducationService.list_professionals(
             formation_id,
+            user,
             search=search,
             status=status,
         )
@@ -283,12 +305,16 @@ def unlink_participant(formation_id: str, target_user_id: str):
 @requires_city_context
 @role_required(*_ALLOWED_ROLES)
 def get_meeting_attendance(formation_id: str, meeting_id: str):
+    user = get_current_user_from_token()
+    if not user:
+        return jsonify({"erro": "Usuário não encontrado"}), 404
     status = request.args.get("status", "all")
     search = request.args.get("search")
     try:
         result = ContinuingEducationService.get_meeting_attendance(
             formation_id,
             meeting_id,
+            user,
             status=status,
             search=search,
         )
@@ -374,11 +400,15 @@ def get_attendance_sheet(formation_id: str, meeting_id: str):
 @requires_city_context
 @role_required(*_ALLOWED_ROLES)
 def report_by_professional(formation_id: str):
+    user = get_current_user_from_token()
+    if not user:
+        return jsonify({"erro": "Usuário não encontrado"}), 404
     situation = request.args.get("situation", "all")
     search = request.args.get("search")
     try:
         result = ContinuingEducationReportService.professionals_report(
             formation_id,
+            user,
             situation=situation,
             search=search,
         )
@@ -392,8 +422,11 @@ def report_by_professional(formation_id: str):
 @requires_city_context
 @role_required(*_ALLOWED_ROLES)
 def report_by_meeting(formation_id: str):
+    user = get_current_user_from_token()
+    if not user:
+        return jsonify({"erro": "Usuário não encontrado"}), 404
     try:
-        result = ContinuingEducationReportService.meetings_report(formation_id)
+        result = ContinuingEducationReportService.meetings_report(formation_id, user)
         return jsonify(result), 200
     except Exception as exc:
         return _handle_service_error(exc, "Erro ao gerar relatório por encontro")
@@ -404,8 +437,11 @@ def report_by_meeting(formation_id: str):
 @requires_city_context
 @role_required(*_ALLOWED_ROLES)
 def report_print(formation_id: str):
+    user = get_current_user_from_token()
+    if not user:
+        return jsonify({"erro": "Usuário não encontrado"}), 404
     try:
-        result = ContinuingEducationReportService.print_report(formation_id)
+        result = ContinuingEducationReportService.print_report(formation_id, user)
         return jsonify(result), 200
     except Exception as exc:
         return _handle_service_error(exc, "Erro ao gerar dados para impressão do relatório")
@@ -416,11 +452,15 @@ def report_print(formation_id: str):
 @requires_city_context
 @role_required(*_ALLOWED_ROLES)
 def report_export_excel(formation_id: str):
+    user = get_current_user_from_token()
+    if not user:
+        return jsonify({"erro": "Usuário não encontrado"}), 404
     situation = request.args.get("situation", "all")
     search = request.args.get("search")
     try:
         xlsx_bytes, filename = ContinuingEducationReportService.export_excel(
             formation_id,
+            user,
             situation=situation,
             search=search,
         )

@@ -74,8 +74,11 @@ def get_certificate_catalog():
 @role_required(*_ALLOWED_ROLES)
 @_guard
 def get_certificate_state(formation_id: str):
+    user = _current_user_or_404()
+    if not user:
+        return jsonify({"erro": "Usuário não encontrado"}), 404
     try:
-        return jsonify(CertificateService.get_state(formation_id)), 200
+        return jsonify(CertificateService.get_state(formation_id, user)), 200
     except Exception as exc:
         return _handle_service_error(exc, "Erro ao carregar certificado da formação")
 
@@ -112,8 +115,11 @@ def upload_certificate_file(formation_id: str):
 @role_required(*_ALLOWED_ROLES)
 @_guard
 def get_certificate_file_content(formation_id: str, side: str):
+    user = _current_user_or_404()
+    if not user:
+        return jsonify({"erro": "Usuário não encontrado"}), 404
     try:
-        data, mime, filename = CertificateService.get_file_content(formation_id, side)
+        data, mime, filename = CertificateService.get_file_content(formation_id, side, user)
         return send_file(
             BytesIO(data),
             mimetype=mime,
@@ -134,8 +140,11 @@ def get_certificate_file_content(formation_id: str, side: str):
 @role_required(*_ALLOWED_ROLES)
 @_guard
 def delete_certificate_file(formation_id: str, side: str):
+    user = _current_user_or_404()
+    if not user:
+        return jsonify({"erro": "Usuário não encontrado"}), 404
     try:
-        return jsonify(CertificateService.delete_file(formation_id, side)), 200
+        return jsonify(CertificateService.delete_file(formation_id, side, user)), 200
     except Exception as exc:
         return _handle_service_error(exc, "Erro ao remover arquivo do certificado")
 
@@ -146,8 +155,11 @@ def delete_certificate_file(formation_id: str, side: str):
 @role_required(*_ALLOWED_ROLES)
 @_guard
 def save_certificate_fields(formation_id: str):
+    user = _current_user_or_404()
+    if not user:
+        return jsonify({"erro": "Usuário não encontrado"}), 404
     try:
-        return jsonify(CertificateService.save_fields(formation_id, _json_body())), 200
+        return jsonify(CertificateService.save_fields(formation_id, user, _json_body())), 200
     except Exception as exc:
         return _handle_service_error(exc, "Erro ao salvar posições dos campos")
 
@@ -158,8 +170,11 @@ def save_certificate_fields(formation_id: str):
 @role_required(*_ALLOWED_ROLES)
 @_guard
 def preview_certificate(formation_id: str):
+    user = _current_user_or_404()
+    if not user:
+        return jsonify({"erro": "Usuário não encontrado"}), 404
     try:
-        data = CertificateService.preview_pdf(formation_id, _json_body())
+        data = CertificateService.preview_pdf(formation_id, user, _json_body())
         return send_file(
             BytesIO(data),
             mimetype="application/pdf",
@@ -223,8 +238,12 @@ def issue_certificates_batch(formation_id: str):
 @role_required(*_ALLOWED_ROLES)
 @_guard
 def list_certificates():
+    user = _current_user_or_404()
+    if not user:
+        return jsonify({"erro": "Usuário não encontrado"}), 404
     try:
         result = CertificateService.list_certificates(
+            user,
             search=request.args.get("search"),
             formation_id=request.args.get("formationId"),
             status=request.args.get("status"),
@@ -242,10 +261,13 @@ def list_certificates():
 @role_required(*_ALLOWED_ROLES)
 @_guard
 def download_certificates_archive():
+    user = _current_user_or_404()
+    if not user:
+        return jsonify({"erro": "Usuário não encontrado"}), 404
     raw_ids = request.args.getlist("ids")
     ids = [part for raw in raw_ids for part in raw.split(",") if part.strip()]
     try:
-        data, filename = CertificateService.build_archive(ids)
+        data, filename = CertificateService.build_archive(ids, user)
         return send_file(
             BytesIO(data),
             mimetype="application/zip",
@@ -292,8 +314,11 @@ def validate_certificate_public(code: str):
 @role_required(*_ALLOWED_ROLES)
 @_guard
 def get_certificate(certificate_id: str):
+    user = _current_user_or_404()
+    if not user:
+        return jsonify({"erro": "Usuário não encontrado"}), 404
     try:
-        return jsonify(CertificateService.get_certificate(certificate_id)), 200
+        return jsonify(CertificateService.get_certificate(certificate_id, user)), 200
     except Exception as exc:
         return _handle_service_error(exc, "Erro ao carregar certificado")
 
@@ -304,8 +329,11 @@ def get_certificate(certificate_id: str):
 @role_required(*_ALLOWED_ROLES)
 @_guard
 def download_certificate_pdf(certificate_id: str):
+    user = _current_user_or_404()
+    if not user:
+        return jsonify({"erro": "Usuário não encontrado"}), 404
     try:
-        data, filename = CertificateService.get_certificate_pdf(certificate_id)
+        data, filename = CertificateService.get_certificate_pdf(certificate_id, user)
         return send_file(
             BytesIO(data),
             mimetype="application/pdf",

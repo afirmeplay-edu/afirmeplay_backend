@@ -74,9 +74,9 @@ def _compute_situation(
     return "em_andamento"
 
 
-def _load_formation_report_context(formation_id: str):
+def _load_formation_report_context(formation_id: str, user: Dict[str, Any]):
     city_id = _require_city_id()
-    formation = _get_formation_or_404(formation_id, city_id=city_id)
+    formation = _get_formation_or_404(formation_id, city_id=city_id, user=user)
     city_payload = _city_info(city_id)
 
     meetings = (
@@ -123,6 +123,7 @@ class ContinuingEducationReportService:
     @staticmethod
     def professionals_report(
         formation_id: str,
+        user: Dict[str, Any],
         *,
         situation: Optional[str] = None,
         search: Optional[str] = None,
@@ -143,7 +144,7 @@ class ContinuingEducationReportService:
             attendances,
             professionals_catalog,
             fallback_users,
-        ) = _load_formation_report_context(formation_id)
+        ) = _load_formation_report_context(formation_id, user)
 
         today = reference_date or date.today()
         total_meetings = len(meetings)
@@ -266,7 +267,7 @@ class ContinuingEducationReportService:
         }
 
     @staticmethod
-    def meetings_report(formation_id: str) -> Dict[str, Any]:
+    def meetings_report(formation_id: str, user: Dict[str, Any]) -> Dict[str, Any]:
         (
             formation,
             city_payload,
@@ -275,7 +276,7 @@ class ContinuingEducationReportService:
             attendances,
             _,
             _,
-        ) = _load_formation_report_context(formation_id)
+        ) = _load_formation_report_context(formation_id, user)
 
         participant_ids = {str(p.user_id) for p in participants}
         linked_count = len(participant_ids)
@@ -362,6 +363,7 @@ class ContinuingEducationReportService:
     @staticmethod
     def print_report(
         formation_id: str,
+        user: Dict[str, Any],
         *,
         reference_date: Optional[date] = None,
     ) -> Dict[str, Any]:
@@ -371,11 +373,12 @@ class ContinuingEducationReportService:
         """
         prof_data = ContinuingEducationReportService.professionals_report(
             formation_id,
+            user,
             situation="all",
             search=None,
             reference_date=reference_date,
         )
-        meetings_data = ContinuingEducationReportService.meetings_report(formation_id)
+        meetings_data = ContinuingEducationReportService.meetings_report(formation_id, user)
 
         return {
             "formation": prof_data["formation"],
@@ -390,6 +393,7 @@ class ContinuingEducationReportService:
     @staticmethod
     def export_excel(
         formation_id: str,
+        user: Dict[str, Any],
         *,
         situation: Optional[str] = None,
         search: Optional[str] = None,
@@ -401,11 +405,12 @@ class ContinuingEducationReportService:
         """
         prof_data = ContinuingEducationReportService.professionals_report(
             formation_id,
+            user,
             situation=situation,
             search=search,
             reference_date=reference_date,
         )
-        meetings_data = ContinuingEducationReportService.meetings_report(formation_id)
+        meetings_data = ContinuingEducationReportService.meetings_report(formation_id, user)
 
         formation = prof_data["formation"]
         municipality_label = (formation.get("municipality") or {}).get("label") or ""

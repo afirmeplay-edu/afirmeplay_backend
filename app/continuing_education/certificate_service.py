@@ -11,8 +11,10 @@ import uuid
 import zipfile
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlsplit, urlunsplit
 from zoneinfo import ZoneInfo
 
+from flask import has_app_context
 from sqlalchemy import or_
 
 from app import db
@@ -59,12 +61,29 @@ _MIME_BY_KIND = {"png": "image/png", "jpeg": "image/jpeg", "webp": "image/webp",
 # ----------------------------------------------------------------------
 
 
-def _frontend_base() -> str:
-    return os.getenv("FRONTEND_URL", "http://localhost:3000").rstrip("/")
+def _frontend_base(city_slug: Optional[str] = None) -> str:
+    raw = os.getenv("FRONTEND_URL", "http://localhost:3000").strip().rstrip("/")
+    slug = (city_slug or "").strip().lower()
+    if not slug:
+        return raw
+    parsed = urlsplit(raw)
+    host = parsed.hostname
+    if not host or host.startswith(f"{slug}."):
+        return raw
+    netloc = f"{slug}.{host}"
+    if parsed.port:
+        netloc = f"{netloc}:{parsed.port}"
+    return urlunsplit((parsed.scheme, netloc, parsed.path.rstrip("/"), "", "")).rstrip("/")
 
 
-def build_validation_url(code: str, city_id: str) -> str:
-    return f"{_frontend_base()}/certificados/validar/{code}?cityId={city_id}"
+def build_validation_url(code: str, city_id: str, city_slug: Optional[str] = None) -> str:
+    slug = (city_slug or "").strip().lower() or None
+    if not slug and city_id and has_app_context():
+        slug = _city_info(city_id).get("slug")
+    base = _frontend_base(slug)
+    if slug:
+        return f"{base}/certificados/validar/{code}"
+    return f"{base}/certificados/validar/{code}?cityId={city_id}"
 
 
 def _today_local():

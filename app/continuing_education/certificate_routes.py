@@ -5,7 +5,7 @@ from __future__ import annotations
 from io import BytesIO
 import logging
 
-from flask import Blueprint, jsonify, request, send_file
+from flask import Blueprint, g, jsonify, request, send_file
 from flask_jwt_extended import jwt_required
 
 from app.continuing_education.certificate_layout import catalog_payload
@@ -16,7 +16,12 @@ from app.continuing_education.routes import _ALLOWED_ROLES, _handle_service_erro
 from app.continuing_education.services import ValidationError
 from app.decorators import requires_city_context
 from app.decorators.role_required import get_current_user_from_token, role_required
-from app.utils.tenant_middleware import city_id_to_schema_name, set_search_path
+from app.utils.tenant_middleware import (
+    TenantContext,
+    city_id_to_schema_name,
+    get_current_tenant_context,
+    set_search_path,
+)
 
 certificate_bp = Blueprint("continuing_education_certificates", __name__, url_prefix="/continuing-education")
 
@@ -253,11 +258,23 @@ def download_certificates_archive():
 
 @certificate_bp.route("/certificates/validate/<string:code>", methods=["GET"])
 def validate_certificate_public(code: str):
-    """Validação pública do QR Code (sem JWT). Aceita `cityId` na query para escolher o município."""
-    city_id = request.args.get("cityId") or request.args.get("city")
+    """Validação pública do QR Code (sem JWT). Usa o subdomínio do município ou `cityId`/`city_id` na query."""
+    city_id = request.args.get("cityId") or request.args.get("city_id") or request.args.get("city")
     try:
         if city_id:
-            set_search_path(city_id_to_schema_name(str(city_id)))
+            schema = city_id_to_schema_name(str(city_id))
+            ctx = getattr(g, "tenant_context", None) or TenantContext()
+            ctx.city_id = str(city_id)
+            ctx.schema = schema
+            ctx.has_tenant_context = True
+            g.tenant_context = ctx
+            set_search_path(schema)
+        else:
+            ctx = get_current_tenant_context()
+            if ctx and ctx.has_tenant_context and ctx.city_id:
+                city_id = str(ctx.city_id)
+            else:
+                raise ValidationError("Município não identificado para validação do certificado.")
         payload = CertificateService.validate_code(code, city_id=city_id)
         return jsonify(payload), 200
     except Exception as exc:

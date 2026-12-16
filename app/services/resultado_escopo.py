@@ -341,6 +341,9 @@ def carregar(
         "course_name": course_name,
         "has_matematica": has_matematica,
         "grupo": is_grupo,
+        # Censo já montado nesta carga (somente leitura). Consumidores
+        # reutilizam campos_participacao / por_turma sem nova passagem.
+        "censo": censo,
     }
 
     return ResultadoEscopoPayload(

@@ -1316,7 +1316,30 @@ paths:
     get:
       tags:
         - Skills
-      summary: Get list of all skills
+      summary: Lista habilidades. Filtros opcionais e combináveis.
+      description: >
+        subject_id, grade_id e matriz só entram na busca quando vêm preenchidos.
+        matriz=todos ou todas (ou ausente) não filtra por matriz.
+      parameters:
+        - name: subject_id
+          in: query
+          required: false
+          schema:
+            type: string
+          description: Disciplina. Omitir para não filtrar por disciplina.
+        - name: grade_id
+          in: query
+          required: false
+          schema:
+            type: string
+          description: Série. Omitir para não filtrar por série.
+        - name: matriz
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [BNCC, SAEB, CAED, SAEB/BNCC, SAVEAL, todos, todas]
+          description: Matriz. todos ou todas ignora este filtro.
       responses:
         '200':
           description: A list of all skills
@@ -15462,6 +15485,60 @@ paths:
         '500':
           $ref: '#/responses/InternalServerError'
   /skills/{skill_id}:
+    patch:
+      tags:
+        - Skills
+      summary: Atualiza uma habilidade, inclusive a matriz.
+      description: >
+        Campos opcionais code, description, subject_id, grade_id, grade_ids e matriz.
+        matriz null ou string vazia remove a matriz.
+      parameters:
+        - name: skill_id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                code:
+                  type: string
+                description:
+                  type: string
+                subject_id:
+                  type: string
+                  nullable: true
+                grade_id:
+                  type: string
+                grade_ids:
+                  type: array
+                  items:
+                    type: string
+                matriz:
+                  type: string
+                  nullable: true
+                  enum: [BNCC, SAEB, CAED, SAEB/BNCC, SAVEAL]
+      responses:
+        '200':
+          description: Habilidade atualizada
+          content:
+            application/json:
+              schema:
+                $ref: '#/schemas/Skill'
+        '400':
+          $ref: '#/responses/BadRequestError'
+        '401':
+          $ref: '#/responses/UnauthorizedError'
+        '403':
+          $ref: '#/responses/ForbiddenError'
+        '404':
+          $ref: '#/responses/NotFoundError'
+        '500':
+          $ref: '#/responses/InternalServerError'
     delete:
       tags:
         - Skills
@@ -18450,6 +18527,15 @@ schemas:
           type: string
         grade_id:
           type: string
+        grade_ids:
+          type: array
+          items:
+            type: string
+        matriz:
+          type: string
+          nullable: true
+          enum: [BNCC, SAEB, CAED, SAEB/BNCC, SAVEAL]
+          description: Nulo quando a habilidade ainda não tem matriz.
       required:
         - id
         - code

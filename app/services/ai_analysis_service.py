@@ -2,8 +2,7 @@
 """
 Serviço para análise de relatórios.
 
-Provedor de analyze_report_data e analyze_intervention_plan_json:
-AI_ANALYSIS_PROVIDER=gemini (padrão) ou openai.
+analyze_report_data e analyze_intervention_plan_json usam a OpenAI.
 """
 
 import logging
@@ -14,10 +13,8 @@ import time
 import unicodedata
 from typing import Dict, Any, Optional, Mapping, List, Tuple
 from app.services.special_education import special_education_label_from_course_text
-import google.generativeai as genai
 from app.openai_config.openai_config import (
     OPENROUTER_MAX_TOKENS,
-    OPENROUTER_TEMPERATURE,
     ANALYSIS_PROMPT_BASE,
     PARTICIPATION_CLASSIFICATION_TABLE,
     PARTICIPATION_ANALYSIS_PROMPT_TEMPLATE,
@@ -261,44 +258,25 @@ _OPENAI_MAPA_SCHEMA: Dict[str, Any] = {
 
 
 class AIAnalysisService:
-    """Serviço para análise de relatórios (Gemini padrão; OpenAI opcional via AI_ANALYSIS_PROVIDER)."""
+    """Serviço para análise de relatórios via OpenAI."""
     
     def __init__(self):
         self.logger = logging.getLogger(__name__)
 
-        provider = self._report_analysis_provider()
-        google_key_set = bool(os.getenv("GOOGLE_AI_STUDIO_API_KEY"))
-        google_model = os.getenv("GOOGLE_AI_STUDIO_MODEL", "gemini-1.5-pro")
         openai_key_set = bool(os.getenv("OPENAI_API_KEY"))
         openai_model = os.getenv("OPENAI_ANALYSIS_MODEL") or _DEFAULT_OPENAI_ANALYSIS_MODEL
         print(
-            f"[AIAnalysisService] init | AI_ANALYSIS_PROVIDER={provider} | "
-            f"GOOGLE_AI_STUDIO_API_KEY set? {google_key_set} | "
-            f"GOOGLE_AI_STUDIO_MODEL={google_model} | "
+            f"[AIAnalysisService] init | provider=openai | "
             f"OPENAI_API_KEY set? {openai_key_set} | "
             f"OPENAI_ANALYSIS_MODEL={openai_model} | "
             f"OPENAI_ANALYSIS_TIMEOUT={self._openai_analysis_timeout_sec()} | "
             f"OPENAI_ANALYSIS_MAX_RETRIES={self._openai_analysis_max_retries()} | "
             f"OPENAI_ANALYSIS_TEMPERATURE={self._openai_analysis_temperature()}"
         )
-        if provider == "openai":
-            print(
-                "[AIAnalysisService] init | analyze_report_data e "
-                "analyze_intervention_plan_json usarão OpenAI"
-            )
-        else:
-            print(
-                "[AIAnalysisService] init | analyze_report_data e "
-                "analyze_intervention_plan_json usarão Google AI Studio (Gemini)"
-            )
-
-    @staticmethod
-    def _report_analysis_provider() -> str:
-        """Provedor de análises: 'openai' ou 'gemini' (padrão)."""
-        raw = (os.getenv("AI_ANALYSIS_PROVIDER") or "gemini").strip().lower()
-        if raw in ("openai", "gemini"):
-            return raw
-        return "gemini"
+        print(
+            "[AIAnalysisService] init | analyze_report_data e "
+            "analyze_intervention_plan_json usarão OpenAI"
+        )
     
     def analyze_report_data(self, report_data: Dict[str, Any]) -> Dict[str, Any]:
         """
@@ -306,7 +284,7 @@ class AIAnalysisService:
         OTIMIZAÇÃO: Consolida todas as análises (participação, proficiência, notas, níveis) 
         em uma única requisição à API para reduzir custos e latência.
 
-        Provedor: AI_ANALYSIS_PROVIDER=gemini (padrão) ou openai.
+        Provedor: OpenAI.
         
         Args:
             report_data: Dados do relatório completo
@@ -344,15 +322,8 @@ class AIAnalysisService:
             # Construir prompt unificado com todos os dados
             unified_prompt = self._build_unified_prompt(report_data, analysis_data, avaliacao_titulo, scope_type)
 
-            provider = self._report_analysis_provider()
-            self.logger.info("analyze_report_data | provider=%s", provider)
-
-            if provider == "openai":
-                analysis_texts = self._analyze_report_data_via_openai(unified_prompt, report_data)
-            else:
-                # Gemini (padrão): texto com marcadores → parse legado
-                unified_response = self._call_openai(unified_prompt)
-                analysis_texts = self._parse_unified_response(unified_response, report_data)
+            self.logger.info("analyze_report_data | provider=openai")
+            analysis_texts = self._analyze_report_data_via_openai(unified_prompt, report_data)
             
             # Validação final: garantir que todas as seções esperadas foram geradas
             self._validate_analysis_completeness(analysis_texts, report_data)
@@ -1388,7 +1359,7 @@ e recomendações práticas para a escola.
     def _openai_analysis_client(self):
         """
         Cliente OpenAI para analyze_report_data e analyze_intervention_plan_json.
-        Reusa OPENAI_API_KEY; timeout/retries só deste caminho (não afetam Gemini).
+        Reusa OPENAI_API_KEY; timeout e retries valem só deste caminho.
         """
         api_key = os.getenv("OPENAI_API_KEY")
         if not api_key:
@@ -1467,7 +1438,7 @@ Regras:
     ) -> Dict[str, Any]:
         """
         Chama OpenAI com Structured Outputs (json_schema strict),
-        normaliza para o mesmo shape do Gemini e aplica fallback por seção.
+        normaliza para o dict de seções do relatório e aplica fallback por seção.
         Se a resposta inteira for inválida, tenta 1 vez a mais; depois propaga.
         """
         model_name = (os.getenv("OPENAI_ANALYSIS_MODEL") or _DEFAULT_OPENAI_ANALYSIS_MODEL).strip()
@@ -1790,7 +1761,7 @@ Regras:
                     f"Análise de habilidades não disponível para {disciplina}."
                 )
 
-        # HTML no mesmo padrão do caminho Gemini (_format_ai_text).
+        # HTML no padrão de exibição do relatório (_format_ai_text).
         result["participacao"] = self._format_ai_text(result["participacao"])
         result["notas"] = self._format_ai_text(result["notas"])
         for disciplina in list(result["proficiencia"].keys()):
@@ -1809,143 +1780,35 @@ Regras:
         return result
 
     def _call_openai(self, prompt: str) -> str:
-        """
-        Chama a API do Google AI Studio (Gemini) para gerar análise.
-        Mantém a mesma assinatura usada anteriormente com OpenRouter.
-        """
+        """Chama a OpenAI e devolve o texto da análise."""
+        model_name = (os.getenv("OPENAI_ANALYSIS_MODEL") or _DEFAULT_OPENAI_ANALYSIS_MODEL).strip()
+        if not model_name:
+            model_name = _DEFAULT_OPENAI_ANALYSIS_MODEL
+        temperature = self._openai_analysis_temperature()
+        print(f"[AIAnalysisService] call | OpenAI | model={model_name}")
+        system_prompt = (
+            "Você atua como um Doutor em Análise de Dados Educacionais e Especialista em "
+            "Avaliação Educacional. Gere texto humanizado e profissional, SEM formatação markdown "
+            "(sem #, ##, *, **). Use parágrafos e títulos em maiúsculas seguidos de dois pontos. "
+            "Respeite rigorosamente as regras de série, segmento e nomenclatura do prompt do usuário."
+        )
         try:
-            # Chave da API do Google AI Studio deve vir de variável de ambiente
-            api_key = os.getenv("GOOGLE_AI_STUDIO_API_KEY")
-            if not api_key:
-                self.logger.error("GOOGLE_AI_STUDIO_API_KEY não configurada no ambiente")
-                raise RuntimeError("Chave da API do Google AI Studio não configurada")
-
-            # Configurar cliente global do Gemini
-            genai.configure(api_key=api_key)
-
-            # Modelo: sempre usar GOOGLE_AI_STUDIO_MODEL do ambiente (ex: gemini-3-pro-preview)
-            model_name = (os.getenv("GOOGLE_AI_STUDIO_MODEL") or "gemini-1.5-pro").strip()
-            if not model_name:
-                model_name = "gemini-1.5-pro"
-            print(f"[AIAnalysisService] call | Google AI Studio (Gemini) | model={model_name}")
-
-            system_prompt = (
-                "Você atua como um Doutor em Análise de Dados Educacionais e Especialista em "
-                "Avaliação Educacional. Gere texto humanizado e profissional, SEM formatação markdown "
-                "(sem #, ##, *, **). Use parágrafos e títulos em maiúsculas seguidos de dois pontos. "
-                "Respeite rigorosamente as regras de série, segmento e nomenclatura do prompt do usuário."
+            client = self._openai_analysis_client()
+            response = client.chat.completions.create(
+                model=model_name,
+                temperature=temperature,
+                max_tokens=OPENROUTER_MAX_TOKENS,
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": prompt},
+                ],
             )
-
-            # Gemini 3 usa "thinking" interno: com prompt longo pode consumir todos os tokens
-            # e devolver finish_reason=MAX_TOKENS sem Part. Reservar mais tokens para a saída.
-            max_tokens = OPENROUTER_MAX_TOKENS
-            if "gemini-3" in (model_name or "").lower():
-                max_tokens = int(os.getenv("GOOGLE_AI_STUDIO_MAX_OUTPUT_TOKENS", "32768"))
-                self.logger.info("Gemini 3 detectado: max_output_tokens=%s (evita resposta vazia com prompts longos)", max_tokens)
-            generation_config = {
-                "temperature": OPENROUTER_TEMPERATURE,
-                "max_output_tokens": max_tokens,
-            }
-
-            model = genai.GenerativeModel(
-                model_name,
-                system_instruction=system_prompt,
-                generation_config=generation_config,
-            )
-
-            response = model.generate_content(prompt)
-
-            # Extrair texto dos candidates/parts (evita ValueError quando response.text
-            # não existe por finish_reason=MAX_TOKENS/SAFETY/etc. ou Part vazia)
-            candidates = getattr(response, "candidates", None) or []
-            for cand in candidates:
-                content = getattr(cand, "content", None)
-                if not content:
-                    continue
-                parts = getattr(content, "parts", None) or []
-                texts = [getattr(p, "text", "") for p in parts if getattr(p, "text", "")]
-                joined = "\n".join(texts).strip()
-                if joined:
-                    return joined
-
-            # Sem texto: logar finish_reason para diagnóstico (2=MAX_TOKENS, 3=SAFETY, etc.)
-            finish_reasons = [getattr(c, "finish_reason", None) for c in candidates]
-            self.logger.error(
-                "Resposta do Google AI sem Part válida. finish_reason(s)=%s. "
-                "Se 2 (MAX_TOKENS), aumente OPENROUTER_MAX_TOKENS ou use modelo com mais saída.",
-                finish_reasons,
-            )
-            raise RuntimeError(
-                "Resposta do Google AI sem conteúdo (finish_reason pode ser MAX_TOKENS ou SAFETY). "
-                "Tente aumentar max_output_tokens ou outro modelo."
-            )
-
+            text = (response.choices[0].message.content or "").strip()
+            if not text:
+                raise RuntimeError("OpenAI retornou resposta vazia")
+            return text
         except Exception as e:
-            self.logger.error(f"Erro ao chamar Google AI Studio: {str(e)}", exc_info=True)
-            raise
-
-    def _call_openai_json(self, prompt: str) -> str:
-        """
-        Chama a API do Google AI Studio (Gemini) exigindo retorno em JSON válido.
-        Mantém o método separado para não alterar o comportamento do fluxo existente de relatórios.
-        """
-        try:
-            api_key = os.getenv("GOOGLE_AI_STUDIO_API_KEY")
-            if not api_key:
-                self.logger.error("GOOGLE_AI_STUDIO_API_KEY não configurada no ambiente")
-                raise RuntimeError("Chave da API do Google AI Studio não configurada")
-
-            genai.configure(api_key=api_key)
-
-            model_name = (os.getenv("GOOGLE_AI_STUDIO_MODEL") or "gemini-1.5-pro").strip() or "gemini-1.5-pro"
-            print(f"[AIAnalysisService] call | Google AI Studio (Gemini) | model={model_name} | json_only=1")
-
-            system_prompt = (
-                "Responda APENAS com um JSON válido (objeto). "
-                "Não use Markdown, não use blocos de código, não use texto antes ou depois do JSON. "
-                "Use apenas aspas duplas em chaves e strings. "
-                "Se algum dado estiver ausente, use null ou string vazia, mas mantenha o JSON válido."
-            )
-
-            max_tokens = OPENROUTER_MAX_TOKENS
-            if "gemini-3" in (model_name or "").lower():
-                max_tokens = int(os.getenv("GOOGLE_AI_STUDIO_MAX_OUTPUT_TOKENS", "32768"))
-                self.logger.info(
-                    "Gemini 3 detectado (json): max_output_tokens=%s", max_tokens
-                )
-
-            generation_config = {
-                "temperature": OPENROUTER_TEMPERATURE,
-                "max_output_tokens": max_tokens,
-            }
-
-            model = genai.GenerativeModel(
-                model_name,
-                system_instruction=system_prompt,
-                generation_config=generation_config,
-            )
-
-            response = model.generate_content(prompt)
-
-            candidates = getattr(response, "candidates", None) or []
-            for cand in candidates:
-                content = getattr(cand, "content", None)
-                if not content:
-                    continue
-                parts = getattr(content, "parts", None) or []
-                texts = [getattr(p, "text", "") for p in parts if getattr(p, "text", "")]
-                joined = "\n".join(texts).strip()
-                if joined:
-                    return joined
-
-            finish_reasons = [getattr(c, "finish_reason", None) for c in candidates]
-            self.logger.error(
-                "Resposta do Google AI sem Part válida (json). finish_reason(s)=%s",
-                finish_reasons,
-            )
-            raise RuntimeError("Resposta do Google AI sem conteúdo (json).")
-        except Exception as e:
-            self.logger.error(f"Erro ao chamar Google AI Studio (json): {str(e)}", exc_info=True)
+            self.logger.error(f"Erro ao chamar OpenAI: {str(e)}", exc_info=True)
             raise
 
     @staticmethod
@@ -2538,28 +2401,15 @@ Regras:
     def analyze_intervention_plan_json(self, prompt: str) -> Dict[str, Any]:
         """
         Gera análise JSON (Relatório Escolar / Mapa de Habilidades) a partir do prompt.
-        Provedor: AI_ANALYSIS_PROVIDER=gemini (padrão) ou openai.
+        Provedor: OpenAI.
         Em falha devolve {error, details} (a tela não quebra).
         """
-        provider = self._report_analysis_provider()
         self.logger.info(
-            "analyze_intervention_plan_json | provider=%s | kind=%s",
-            provider,
+            "analyze_intervention_plan_json | provider=openai | kind=%s",
             self._intervention_consumer_kind(prompt),
         )
         try:
-            if provider == "openai":
-                return self._analyze_intervention_plan_via_openai(prompt)
-
-            # Gemini (padrão) — comportamento inalterado
-            raw = self._call_openai_json(prompt)
-            json_str = self._extract_json_object(raw)
-            if not json_str:
-                return {
-                    "error": "IA não retornou um objeto JSON válido",
-                    "raw": raw,
-                }
-            return json.loads(json_str)
+            return self._analyze_intervention_plan_via_openai(prompt)
         except Exception as e:
             return {
                 "error": "Falha ao gerar análise em JSON",

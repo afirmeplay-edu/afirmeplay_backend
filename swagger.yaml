@@ -1338,8 +1338,13 @@ paths:
           required: false
           schema:
             type: string
-            enum: [BNCC, SAEB, CAED, SAEB/BNCC, SAVEAL, todos, todas]
-          description: Matriz. todos ou todas ignora este filtro.
+          description: Nome ou id da matriz. todos ou todas ignora este filtro.
+        - name: matriz_id
+          in: query
+          required: false
+          schema:
+            type: string
+          description: Id da matriz. Tem prioridade sobre o parâmetro matriz.
       responses:
         '200':
           description: A list of all skills
@@ -15389,12 +15394,29 @@ paths:
           $ref: '#/responses/NotFoundError'
         '500':
           $ref: '#/responses/InternalServerError'
+  /skills/batch/template:
+    get:
+      tags:
+        - Skills
+      summary: Baixa a planilha modelo para cadastrar habilidades em lote
+      responses:
+        '200':
+          description: Arquivo modelo_habilidades.xlsx
+        '401':
+          $ref: '#/responses/UnauthorizedError'
+        '403':
+          $ref: '#/responses/ForbiddenError'
+        '500':
+          $ref: '#/responses/InternalServerError'
   /skills/batch:
     post:
       tags:
         - Skills
-      summary: Cria várias habilidades em lote via JSON.
-      description: "Cria várias habilidades em lote via JSON. Body: { \"skills\": [ { \"code\", \"description\", \"subject_id?\", \"grade_id?\" }, ... ] } Retorna lista de habilidades criadas e lista de erros por índice (itens inválidos são ignorados)."
+      summary: Cria habilidades em lote via JSON ou planilha Excel.
+      description: >
+        JSON: { "skills": [ { "code", "description", "subject_id?", "grade_id?", "matriz_ids?" }, ... ] }.
+        Planilha: multipart com o campo file (.xlsx). A coluna matriz é obrigatória; célula vazia entra sem matriz.
+        Código já existente na mesma disciplina recebe a matriz nova. Matriz já ligada gera aviso.
       requestBody:
         required: false
         content:
@@ -15405,7 +15427,10 @@ paths:
           multipart/form-data:
             schema:
               type: object
-              additionalProperties: true
+              properties:
+                file:
+                  type: string
+                  format: binary
       responses:
         '200':
           description: Success
@@ -15484,6 +15509,137 @@ paths:
           $ref: '#/responses/NotFoundError'
         '500':
           $ref: '#/responses/InternalServerError'
+  /matrizes:
+    get:
+      tags:
+        - Skills
+      summary: Lista as matrizes cadastradas
+      responses:
+        '200':
+          description: Lista de matrizes
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    id:
+                      type: string
+                    name:
+                      type: string
+                    system:
+                      type: boolean
+        '500':
+          $ref: '#/responses/InternalServerError'
+    post:
+      tags:
+        - Skills
+      summary: Cria uma matriz
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name:
+                  type: string
+      responses:
+        '201':
+          description: Matriz criada
+        '400':
+          $ref: '#/responses/BadRequestError'
+        '401':
+          $ref: '#/responses/UnauthorizedError'
+        '403':
+          $ref: '#/responses/ForbiddenError'
+        '409':
+          description: Nome já existe
+        '500':
+          $ref: '#/responses/InternalServerError'
+  /matrizes/{matriz_id}/skills:
+    get:
+      tags:
+        - Skills
+      summary: Habilidades ligadas à matriz
+      parameters:
+        - name: matriz_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Lista de habilidades
+        '404':
+          $ref: '#/responses/NotFoundError'
+    put:
+      tags:
+        - Skills
+      summary: Substitui as habilidades da matriz
+      description: Não remove a habilidade das outras matrizes.
+      parameters:
+        - name: matriz_id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                skill_ids:
+                  type: array
+                  items:
+                    type: string
+      responses:
+        '200':
+          description: Vínculos atualizados
+        '400':
+          $ref: '#/responses/BadRequestError'
+        '401':
+          $ref: '#/responses/UnauthorizedError'
+        '403':
+          $ref: '#/responses/ForbiddenError'
+        '404':
+          $ref: '#/responses/NotFoundError'
+    post:
+      tags:
+        - Skills
+      summary: Acrescenta habilidades à matriz
+      parameters:
+        - name: matriz_id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                skill_ids:
+                  type: array
+                  items:
+                    type: string
+      responses:
+        '200':
+          description: Habilidades acrescentadas
+        '400':
+          $ref: '#/responses/BadRequestError'
+        '401':
+          $ref: '#/responses/UnauthorizedError'
+        '403':
+          $ref: '#/responses/ForbiddenError'
+        '404':
+          $ref: '#/responses/NotFoundError'
   /skills/{skill_id}:
     patch:
       tags:
@@ -15521,7 +15677,14 @@ paths:
                 matriz:
                   type: string
                   nullable: true
-                  enum: [BNCC, SAEB, CAED, SAEB/BNCC, SAVEAL]
+                matriz_ids:
+                  type: array
+                  items:
+                    type: string
+                matrizes:
+                  type: array
+                  items:
+                    type: string
       responses:
         '200':
           description: Habilidade atualizada
@@ -18534,8 +18697,20 @@ schemas:
         matriz:
           type: string
           nullable: true
-          enum: [BNCC, SAEB, CAED, SAEB/BNCC, SAVEAL]
-          description: Nulo quando a habilidade ainda não tem matriz.
+          description: Primeiro nome da lista, mantido por compatibilidade.
+        matriz_ids:
+          type: array
+          items:
+            type: string
+        matrizes:
+          type: array
+          items:
+            type: object
+            properties:
+              id:
+                type: string
+              name:
+                type: string
       required:
         - id
         - code

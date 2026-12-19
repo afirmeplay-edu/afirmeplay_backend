@@ -117,9 +117,8 @@ services:
       MINIO_SECRET_KEY: ${MINIO_SECRET_KEY}
       MINIO_SECURE: ${MINIO_SECURE}
 
-      # Google AI Studio
-      GOOGLE_AI_STUDIO_API_KEY: ${GOOGLE_AI_STUDIO_API_KEY}
-      GOOGLE_AI_STUDIO_MODEL: ${GOOGLE_AI_STUDIO_MODEL}
+      # OpenAI (análise de avaliações)
+      OPENAI_API_KEY: ${OPENAI_API_KEY}
 
       # App Environment
       APP_ENV: ${APP_ENV}
@@ -174,9 +173,8 @@ services:
       MINIO_SECRET_KEY: ${MINIO_SECRET_KEY}
       MINIO_SECURE: ${MINIO_SECURE}
 
-      # Google AI Studio
-      GOOGLE_AI_STUDIO_API_KEY: ${GOOGLE_AI_STUDIO_API_KEY}
-      GOOGLE_AI_STUDIO_MODEL: ${GOOGLE_AI_STUDIO_MODEL}
+      # OpenAI (análise de avaliações)
+      OPENAI_API_KEY: ${OPENAI_API_KEY}
 
       # App Environment
       APP_ENV: ${APP_ENV}

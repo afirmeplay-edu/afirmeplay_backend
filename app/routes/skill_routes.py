@@ -1,6 +1,8 @@
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, jsonify, request, send_file
 from app.models.skill import Skill
+from app.models.matriz import Matriz
 from app.models.grades import Grade
+from app.models.subject import Subject
 from app.models.question import Question
 from app.models.test import Test
 from app.models.classTest import ClassTest
@@ -18,13 +20,18 @@ from app.routes.answer_sheet_evaluation_listing import (
 )
 from app.permissions.rules import get_user_permission_scope
 from app.utils.eja_grade_mapping import get_effective_grade_id_for_skills
-from sqlalchemy import and_, or_
+from sqlalchemy import and_, func, or_
 
 from app.utils.skill_matriz import (
     MATRIZES_COM_DX_PROVISORIO,
     infer_matriz_from_code,
     parse_matriz_filter,
-    parse_stored_matriz,
+)
+from app.utils.skill_sheet import (
+    build_skill_template,
+    fold_text,
+    read_skill_sheet,
+    split_cell_list,
 )
 
 import logging
@@ -32,9 +39,15 @@ import logging
 skill_bp = Blueprint('skill_bp', __name__)
 
 
+def _matrizes_payload(skill):
+    rows = sorted(skill.matrizes or [], key=lambda m: (m.name or "").lower())
+    return [{"id": str(m.id), "name": m.name} for m in rows]
+
+
 def _skill_to_dict(skill):
     """Retorna dicionário padrão de uma skill para resposta JSON. grade_ids: lista de IDs das turmas."""
     grade_ids = [str(g.id) for g in (skill.grades or [])]
+    matrizes = _matrizes_payload(skill)
     return {
         "id": str(skill.id),
         "code": skill.code,
@@ -42,17 +55,130 @@ def _skill_to_dict(skill):
         "subject_id": skill.subject_id,
         "grade_ids": grade_ids,
         "grade_id": grade_ids[0] if grade_ids else None,  # compatibilidade: primeiro da lista
-        "matriz": skill.matriz,
+        "matrizes": matrizes,
+        "matriz_ids": [item["id"] for item in matrizes],
+        # compatibilidade: primeiro nome, ou null se a habilidade não tiver matriz
+        "matriz": matrizes[0]["name"] if matrizes else None,
     }
 
 
-def _filtered_skills(subject_id, grade_id, matriz_raw):
+def _find_matriz(token):
+    """Localiza matriz por id ou por nome. Retorna (matriz, erro)."""
+    if token is None:
+        return None, None
+    text = str(token).strip()
+    if not text:
+        return None, None
+    matriz_uuid = ensure_uuid(text)
+    if matriz_uuid:
+        matriz = Matriz.query.get(matriz_uuid)
+        if not matriz:
+            return None, "Matriz não encontrada"
+        return matriz, None
+    matriz = Matriz.query.filter(func.lower(Matriz.name) == text.lower()).first()
+    if not matriz:
+        return None, "Matriz não encontrada"
+    return matriz, None
+
+
+def _resolve_filter_matriz(matriz_raw, matriz_id_raw):
+    """Resolve matriz ou matriz_id da query. Retorna (matriz, erro). matriz None = sem filtro."""
+    matriz_id = (matriz_id_raw or "").strip() or None
+    if matriz_id:
+        matriz_uuid = ensure_uuid(matriz_id)
+        if not matriz_uuid:
+            return None, "matriz_id inválido"
+        matriz = Matriz.query.get(matriz_uuid)
+        if not matriz:
+            return None, "Matriz não encontrada"
+        return matriz, None
+    token, err = parse_matriz_filter(matriz_raw)
+    if err:
+        return None, err
+    if not token:
+        return None, None
+    return _find_matriz(token)
+
+
+def _matrizes_from_payload(data, code=None, infer_if_absent=False):
+    """
+    Lê matriz_ids, matrizes ou matriz do body.
+
+    Retorna (informado, lista de Matriz, erro).
+    Lista vazia com informado True limpa os vínculos.
+    """
+    if not isinstance(data, dict):
+        return False, [], None
+
+    if "matriz_ids" in data:
+        raw = data.get("matriz_ids")
+        if raw is None:
+            return True, [], None
+        if not isinstance(raw, list):
+            return True, [], "matriz_ids deve ser uma lista"
+        found = []
+        seen = set()
+        for item in raw:
+            if item in (None, ""):
+                continue
+            matriz, err = _find_matriz(item)
+            if err:
+                return True, [], err
+            if matriz.id not in seen:
+                seen.add(matriz.id)
+                found.append(matriz)
+        return True, found, None
+
+    if "matrizes" in data:
+        raw = data.get("matrizes")
+        if raw is None:
+            return True, [], None
+        if not isinstance(raw, list):
+            return True, [], "matrizes deve ser uma lista"
+        found = []
+        seen = set()
+        for item in raw:
+            name = item.get("name") if isinstance(item, dict) else item
+            if name in (None, ""):
+                continue
+            matriz, err = _find_matriz(name if not isinstance(item, dict) or not item.get("id") else item.get("id"))
+            if err:
+                return True, [], err
+            if matriz.id not in seen:
+                seen.add(matriz.id)
+                found.append(matriz)
+        return True, found, None
+
+    if "matriz" in data:
+        raw = data.get("matriz")
+        if raw is None or (isinstance(raw, str) and not str(raw).strip()):
+            return True, [], None
+        matriz, err = _find_matriz(raw)
+        if err:
+            return True, [], err
+        return True, [matriz], None
+
+    if infer_if_absent and code:
+        inferred = infer_matriz_from_code(code)
+        if inferred:
+            matriz, err = _find_matriz(inferred)
+            if err:
+                return False, [], None
+            return True, [matriz], None
+    return False, [], None
+
+
+def _attach_matrizes(skill, matrizes):
+    skill.matrizes = list(matrizes or [])
+
+
+def _filtered_skills(subject_id, grade_id, matriz_raw, matriz_id_raw=None):
     """
     Aplica só os filtros que vieram preenchidos.
     matriz ausente, vazia, todos ou todas não restringe por matriz.
     Retorna (lista, mensagem_erro).
     """
-    matriz, err = parse_matriz_filter(matriz_raw)
+    matriz, err = _resolve_filter_matriz(matriz_raw, matriz_id_raw)
     if err:
         return None, err
 
@@ -66,19 +192,21 @@ def _filtered_skills(subject_id, grade_id, matriz_raw):
             return None, "grade_id inválido"
         query = query.filter(Skill.grades.any(Grade.id == grade_uuid))
     if matriz:
-        if matriz in MATRIZES_COM_DX_PROVISORIO:
-            # D1/D2 sem matriz aparecem em SAEB e em SAVEAL até o usuário classificar.
+        linked = Skill.matrizes.any(Matriz.id == matriz.id)
+        system_name = (matriz.name or "").upper()
+        if system_name in MATRIZES_COM_DX_PROVISORIO:
+            # D1/D2 ainda sem nenhuma matriz aparecem em SAEB e em SAVEAL.
             query = query.filter(
                 or_(
-                    Skill.matriz == matriz,
+                    linked,
                     and_(
-                        Skill.matriz.is_(None),
+                        ~Skill.matrizes.any(),
                         Skill.code.op("~*")(r"^D[0-9]+$"),
                     ),
                 )
             )
         else:
-            query = query.filter(Skill.matriz == matriz)
+            query = query.filter(linked)
     return query.all(), None
 
 
@@ -129,7 +257,7 @@ def get_all_skills():
         in: query
         type: string
         required: false
-        description: BNCC, SAEB, CAED, SAEB/BNCC, SAVEAL, todos ou todas.
+        description: Nome ou id da matriz, todos ou todas.
     responses:
       200:
         description: Lista de skills retornada com sucesso.
@@ -145,7 +273,12 @@ def get_all_skills():
     try:
         subject_id = (request.args.get("subject_id") or "").strip() or None
         grade_id = (request.args.get("grade_id") or "").strip() or None
-        skills, err = _filtered_skills(subject_id, grade_id, request.args.get("matriz"))
+        skills, err = _filtered_skills(
+            subject_id,
+            grade_id,
+            request.args.get("matriz"),
+            request.args.get("matriz_id"),
+        )
         if err:
             return jsonify({"error": err}), 400
         return jsonify([_skill_to_dict(skill) for skill in skills]), 200
@@ -161,7 +294,7 @@ def create_skill():
     Cria uma nova habilidade (skill) no banco.
     Body JSON: code (obrigatório), description (obrigatório), subject_id (opcional),
     grade_id (opcional, uma turma) ou grade_ids (opcional, lista de turmas),
-    matriz (opcional: BNCC, SAEB, CAED, SAEB/BNCC, SAVEAL; omitir deixa sem matriz).
+    matriz, matrizes ou matriz_ids (opcional). Uma habilidade pode ter várias matrizes.
     """
     try:
         data = request.get_json(silent=True)
@@ -175,11 +308,9 @@ def create_skill():
         if not description:
             return jsonify({"error": "description é obrigatório"}), 400
 
-        matriz_informed, matriz, matriz_err = parse_stored_matriz(data)
+        _, matrizes, matriz_err = _matrizes_from_payload(data, code=code, infer_if_absent=True)
         if matriz_err:
             return jsonify({"error": matriz_err}), 400
-        if not matriz_informed:
-            matriz = infer_matriz_from_code(code)
 
         subject_id = data.get("subject_id")
         if subject_id is not None and subject_id != "":
@@ -195,11 +326,11 @@ def create_skill():
             code=code,
             description=description,
             subject_id=subject_id,
-            matriz=matriz,
         )
         db.session.add(skill)
         db.session.flush()
         _attach_grades(skill, grade_uuids)
+        _attach_matrizes(skill, matrizes)
         db.session.commit()
         return jsonify(_skill_to_dict(skill)), 201
     except Exception as e:
@@ -221,11 +352,9 @@ def _parse_skill_item(data, index):
         return None, "code é obrigatório"
     if not description:
         return None, "description é obrigatório"
-    matriz_informed, matriz, matriz_err = parse_stored_matriz(data)
+    _, matrizes, matriz_err = _matrizes_from_payload(data, code=code, infer_if_absent=True)
     if matriz_err:
         return None, matriz_err
-    if not matriz_informed:
-        matriz = infer_matriz_from_code(code)
     subject_id = data.get("subject_id")
     if subject_id is not None and subject_id != "":
         subject_id = str(subject_id).strip() or None
@@ -238,9 +367,204 @@ def _parse_skill_item(data, index):
         "code": code,
         "description": description,
         "subject_id": subject_id,
-        "matriz": matriz,
+        "matrizes": matrizes,
         "grade_ids": grade_uuids,
     }, None
+
+
+def _grade_sheet_label(grade):
+    """Nome da série exatamente como está cadastrado no sistema."""
+    return (grade.name or "").strip()
+
+
+def _lookup_by_name(rows, token, label):
+    """
+    rows: lista de objetos com id e um texto de busca.
+    token pode ser UUID ou nome.
+    Retorna (objeto, erro).
+    """
+    text = (token or "").strip()
+    if not text:
+        return None, None
+    wanted_uuid = ensure_uuid(text)
+    if wanted_uuid:
+        for row in rows:
+            if str(row.id) == str(wanted_uuid) or str(row.id) == text:
+                return row, None
+        return None, f"{label} não encontrada: {text}"
+
+    folded = fold_text(text)
+    matches = [row for row in rows if fold_text(row._sheet_name) == folded]
+    if not matches and label == "Série":
+        matches = [row for row in rows if fold_text(row.name) == folded]
+    if not matches:
+        return None, f"{label} não encontrada: {text}"
+    if len(matches) > 1:
+        return None, f"{label} ambígua: {text}. Use o nome da lista da planilha"
+    return matches[0], None
+
+
+def _resolve_sheet_matrizes(cell):
+    names = split_cell_list(cell)
+    found = []
+    seen = set()
+    all_matrizes = Matriz.query.all()
+    for row in all_matrizes:
+        row._sheet_name = row.name
+    for name in names:
+        matriz, err = _lookup_by_name(all_matrizes, name, "Matriz")
+        if err:
+            return None, err
+        if matriz.id not in seen:
+            seen.add(matriz.id)
+            found.append(matriz)
+    return found, None
+
+
+def _find_existing_skill(code, subject_id):
+    query = Skill.query.filter(func.lower(Skill.code) == code.lower())
+    if subject_id:
+        query = query.filter(Skill.subject_id == str(subject_id))
+    else:
+        query = query.filter(or_(Skill.subject_id.is_(None), Skill.subject_id == ""))
+    matches = query.all()
+    if len(matches) > 1:
+        return None, "Há mais de uma habilidade com este código e disciplina"
+    if not matches:
+        return None, None
+    return matches[0], None
+
+
+def _import_skill_rows(rows):
+    """Aplica as linhas da planilha. Retorna o dicionário de resposta."""
+    subjects = Subject.query.all()
+    for subject in subjects:
+        subject._sheet_name = (subject.name or "").strip()
+    grades = Grade.query.all()
+    for grade in grades:
+        grade._sheet_name = _grade_sheet_label(grade)
+
+    created = []
+    updated = []
+    warnings = []
+    errors = []
+
+    for item in rows:
+        row_no = item["row"]
+        code = item.get("codigo") or ""
+        description = item.get("descricao") or ""
+        if not code:
+            errors.append({"row": row_no, "error": "codigo é obrigatório"})
+            continue
+        if not description:
+            errors.append({"row": row_no, "error": "descricao é obrigatória"})
+            continue
+
+        subject = None
+        if item.get("disciplina"):
+            subject, err = _lookup_by_name(subjects, item["disciplina"], "Disciplina")
+            if err:
+                errors.append({"row": row_no, "error": err})
+                continue
+        subject_id = str(subject.id) if subject else None
+
+        grade_uuids = []
+        grade_error = None
+        for grade_token in split_cell_list(item.get("serie")):
+            grade, err = _lookup_by_name(grades, grade_token, "Série")
+            if err:
+                grade_error = err
+                break
+            grade_uuids.append(grade.id)
+        if grade_error:
+            errors.append({"row": row_no, "error": grade_error})
+            continue
+
+        matrizes, matriz_err = _resolve_sheet_matrizes(item.get("matriz"))
+        if matriz_err:
+            errors.append({"row": row_no, "error": matriz_err})
+            continue
+
+        existing, find_err = _find_existing_skill(code, subject_id)
+        if find_err:
+            errors.append({"row": row_no, "error": find_err})
+            continue
+
+        if existing:
+            if not matrizes:
+                warnings.append({
+                    "row": row_no,
+                    "warning": f"Habilidade {code} já existe e a linha não trouxe matriz",
+                })
+                continue
+            current_ids = {m.id for m in (existing.matrizes or [])}
+            already = [m.name for m in matrizes if m.id in current_ids]
+            missing = [m for m in matrizes if m.id not in current_ids]
+            if not missing:
+                warnings.append({
+                    "row": row_no,
+                    "warning": (
+                        f"Habilidade {code} já possui a matriz "
+                        + ", ".join(already)
+                    ),
+                })
+                continue
+            for matriz in missing:
+                existing.matrizes.append(matriz)
+            updated.append(_skill_to_dict(existing))
+            if already:
+                warnings.append({
+                    "row": row_no,
+                    "warning": (
+                        f"Habilidade {code} já possuía a matriz "
+                        + ", ".join(already)
+                        + ". As demais foram acrescentadas"
+                    ),
+                })
+            continue
+
+        skill = Skill(code=code, description=description, subject_id=subject_id)
+        db.session.add(skill)
+        db.session.flush()
+        _attach_grades(skill, grade_uuids)
+        _attach_matrizes(skill, matrizes)
+        created.append(_skill_to_dict(skill))
+
+    return created, updated, warnings, errors
+
+
+@skill_bp.route('/skills/batch/template', methods=['GET'])
+@jwt_required()
+@role_required("admin", "professor", "coordenador", "diretor", "tecadm")
+def download_skills_batch_template():
+    """Gera a planilha base para o usuário preencher e enviar no lote."""
+    try:
+        # Mesma fonte de GET /subjects: só disciplinas cadastradas em public.subject.
+        subjects = [
+            ((subject.name or "").strip(), str(subject.id))
+            for subject in Subject.query.order_by(Subject.name.asc()).all()
+            if (subject.name or "").strip()
+        ]
+        grades = [
+            (_grade_sheet_label(grade), str(grade.id))
+            for grade in Grade.query.order_by(Grade.name.asc()).all()
+            if _grade_sheet_label(grade)
+        ]
+        matrizes = [
+            ((matriz.name or "").strip(), str(matriz.id))
+            for matriz in Matriz.query.order_by(Matriz.name.asc()).all()
+            if (matriz.name or "").strip()
+        ]
+        output = build_skill_template(subjects, grades, matrizes)
+        return send_file(
+            output,
+            mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            as_attachment=True,
+            download_name="modelo_habilidades.xlsx",
+        )
+    except Exception as e:
+        logging.error(f"Erro ao gerar planilha de habilidades: {str(e)}", exc_info=True)
+        return jsonify({"error": str(e)}), 500
 
 
 @skill_bp.route('/skills/batch', methods=['POST'])
@@ -248,11 +572,38 @@ def _parse_skill_item(data, index):
 @role_required("admin", "professor", "coordenador", "diretor", "tecadm")
 def create_skills_batch():
     """
-    Cria várias habilidades em lote via JSON.
-    Body: { "skills": [ { "code", "description", "subject_id?", "grade_id?", "matriz?" }, ... ] }
+    Cria várias habilidades em lote via JSON ou planilha .xlsx.
+    JSON: { "skills": [ { "code", "description", "subject_id?", "grade_id?", "matriz_ids?" }, ... ] }
+    Planilha: multipart com o campo file. A coluna matriz é obrigatória; célula vazia entra sem matriz.
     Retorna lista de habilidades criadas e lista de erros por índice (itens inválidos são ignorados).
     """
     try:
+        upload = request.files.get("file") if request.files else None
+        if upload and upload.filename:
+            rows, sheet_err = read_skill_sheet(upload)
+            if sheet_err:
+                return jsonify({"error": sheet_err}), 400
+            created, updated, warnings, errors = _import_skill_rows(rows)
+            if not created and not updated:
+                db.session.rollback()
+                return jsonify({
+                    "error": "Nenhuma habilidade foi gravada",
+                    "errors": errors,
+                    "warnings": warnings,
+                }), 400
+            db.session.commit()
+            response = {
+                "created": created,
+                "updated": updated,
+                "count": len(created),
+                "updated_count": len(updated),
+            }
+            if errors:
+                response["errors"] = errors
+            if warnings:
+                response["warnings"] = warnings
+            return jsonify(response), 201
+
         data = request.get_json(silent=True)
         if not data:
             return jsonify({"error": "Corpo JSON obrigatório"}), 400
@@ -280,10 +631,12 @@ def create_skills_batch():
 
         for kwargs in to_insert:
             grade_ids = kwargs.pop("grade_ids", [])
+            matrizes = kwargs.pop("matrizes", [])
             skill = Skill(**kwargs)
             db.session.add(skill)
             db.session.flush()
             _attach_grades(skill, grade_ids)
+            _attach_matrizes(skill, matrizes)
             created.append(_skill_to_dict(skill))
 
         db.session.commit()
@@ -303,8 +656,10 @@ def create_skills_batch():
 def update_skill(skill_id):
     """
     Atualiza uma habilidade.
-    Campos opcionais: code, description, subject_id, grade_id, grade_ids, matriz.
-    matriz null ou string vazia remove a matriz. Séries enviadas substituem as atuais.
+    Campos opcionais: code, description, subject_id, grade_id, grade_ids,
+    matriz, matrizes, matriz_ids.
+    matriz null, lista vazia ou string vazia remove os vínculos. Séries e matrizes
+    enviadas substituem as atuais.
     """
     try:
         skill_uuid = ensure_uuid(skill_id)
@@ -315,7 +670,10 @@ def update_skill(skill_id):
         if not isinstance(data, dict) or not data:
             return jsonify({"error": "Corpo JSON obrigatório"}), 400
 
-        editable = {"code", "description", "subject_id", "grade_id", "grade_ids", "matriz"}
+        editable = {
+            "code", "description", "subject_id", "grade_id", "grade_ids",
+            "matriz", "matrizes", "matriz_ids",
+        }
         if not editable.intersection(data):
             return jsonify({"error": "Nenhum campo para atualizar"}), 400
 
@@ -337,9 +695,9 @@ def update_skill(skill_id):
             if raw_subject is not None and raw_subject != "":
                 subject_id = str(raw_subject).strip() or None
 
-        matriz = None
-        if "matriz" in data:
-            _, matriz, matriz_err = parse_stored_matriz(data)
+        matrizes = None
+        if {"matriz", "matrizes", "matriz_ids"} & set(data):
+            _, matrizes, matriz_err = _matrizes_from_payload(data)
             if matriz_err:
                 return jsonify({"error": matriz_err}), 400
 
@@ -359,8 +717,8 @@ def update_skill(skill_id):
             skill.description = description
         if "subject_id" in data:
             skill.subject_id = subject_id
-        if "matriz" in data:
-            skill.matriz = matriz
+        if matrizes is not None:
+            _attach_matrizes(skill, matrizes)
         if grade_uuids is not None:
             skill.grades = []
             _attach_grades(skill, grade_uuids)
@@ -534,6 +892,8 @@ def get_skills_by_evaluation(test_id):
                             "grade_ids": [],
                             "grade_id": None,
                             "matriz": None,
+                            "matrizes": [],
+                            "matriz_ids": [],
                             "source": "topology",
                         }
                     )
@@ -615,17 +975,9 @@ def get_skills_by_evaluation(test_id):
             skill_obj = skills_by_id.get(skill_code.strip('{}')) or skills_by_code.get(skill_code)
             subject_id, grade_id = skill_to_subject.get(skill_code, (None, None))
             if skill_obj:
-                grade_ids = [str(g.id) for g in (skill_obj.grades or [])]
-                skills_data.append({
-                    "id": skill_obj.id,
-                    "code": skill_obj.code,
-                    "description": skill_obj.description,
-                    "subject_id": skill_obj.subject_id,
-                    "grade_ids": grade_ids,
-                    "grade_id": grade_ids[0] if grade_ids else None,
-                    "matriz": skill_obj.matriz,
-                    "source": "database"
-                })
+                item = _skill_to_dict(skill_obj)
+                item["source"] = "database"
+                skills_data.append(item)
             else:
                 skills_data.append({
                     "id": None,
@@ -634,6 +986,8 @@ def get_skills_by_evaluation(test_id):
                     "subject_id": subject_id,
                     "grade_id": grade_id,
                     "matriz": None,
+                    "matrizes": [],
+                    "matriz_ids": [],
                     "source": "question"
                 })
 

@@ -1,46 +1,13 @@
 # -*- coding: utf-8 -*-
-"""Matriz de habilidade: valor gravado e filtro todos/todas."""
+"""Matriz de habilidade: nome, filtro e inferência pelo código."""
 
 from app.utils.skill_matriz import (
     MATRIZES_COM_DX_PROVISORIO,
     infer_matriz_from_code,
     is_dx_code,
+    normalize_matriz_name,
     parse_matriz_filter,
-    parse_stored_matriz,
 )
-
-
-def test_matriz_ausente_nao_grava():
-    informed, value, err = parse_stored_matriz({"code": "EF01MA01"})
-    assert informed is False
-    assert value is None
-    assert err is None
-
-
-def test_matriz_vazia_limpa():
-    informed, value, err = parse_stored_matriz({"matriz": ""})
-    assert informed is True
-    assert value is None
-    assert err is None
-    informed, value, err = parse_stored_matriz({"matriz": None})
-    assert value is None
-    assert err is None
-
-
-def test_matriz_aceita_canonico_sem_case():
-    informed, value, err = parse_stored_matriz({"matriz": "saeb/bncc"})
-    assert informed is True
-    assert value == "SAEB/BNCC"
-    assert err is None
-    _, value, err = parse_stored_matriz({"matriz": "BNCC"})
-    assert value == "BNCC"
-    assert err is None
-
-
-def test_matriz_recusada():
-    _, value, err = parse_stored_matriz({"matriz": "ENEM"})
-    assert value is None
-    assert err
 
 
 def test_filtro_todos_nao_restringe():
@@ -50,12 +17,24 @@ def test_filtro_todos_nao_restringe():
     assert parse_matriz_filter("TODAS") == (None, None)
 
 
-def test_filtro_matriz_especifica():
+def test_filtro_aceita_nome_cadastrado_ou_inicial():
     value, err = parse_matriz_filter("caed")
     assert value == "CAED"
     assert err is None
-    value, err = parse_matriz_filter("qualquer")
-    assert value is None
+    value, err = parse_matriz_filter("SPAECE")
+    assert value == "SPAECE"
+    assert err is None
+
+
+def test_nome_de_matriz():
+    name, err = normalize_matriz_name("  spaece ")
+    assert name == "spaece"
+    assert err is None
+    name, err = normalize_matriz_name("saeb")
+    assert name == "SAEB"
+    assert err is None
+    name, err = normalize_matriz_name("  ")
+    assert name is None
     assert err
 
 

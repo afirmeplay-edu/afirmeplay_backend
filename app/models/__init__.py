@@ -16,6 +16,7 @@ from .testQuestion import TestQuestion
 from .educationStage import EducationStage
 from .grades import Grade
 from .skill import Skill
+from .matriz import Matriz
 from .question import Question
 from .studentAnswer import StudentAnswer
 from .testSession import TestSession

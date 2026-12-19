@@ -374,6 +374,8 @@ def create_app():
     app.register_blueprint(professor_route.bp)
     app.register_blueprint(subject_routes.bp)
     app.register_blueprint(skill_routes.skill_bp)
+    from .routes import matriz_routes
+    app.register_blueprint(matriz_routes.matriz_bp)
     app.register_blueprint(student_answer_routes.bp)
     app.register_blueprint(userQuickLinks_routes.bp)
     app.register_blueprint(evaluation_results_routes.bp)

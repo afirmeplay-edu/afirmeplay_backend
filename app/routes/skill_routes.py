@@ -1,7 +1,8 @@
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, jsonify, request, send_file
 from app.models.skill import Skill
 from app.models.matriz import Matriz
 from app.models.grades import Grade
+from app.models.subject import Subject
 from app.models.question import Question
 from app.models.test import Test
 from app.models.classTest import ClassTest
@@ -25,6 +26,12 @@ from app.utils.skill_matriz import (
     MATRIZES_COM_DX_PROVISORIO,
     infer_matriz_from_code,
     parse_matriz_filter,
+)
+from app.utils.skill_sheet import (
+    build_skill_template,
+    fold_text,
+    read_skill_sheet,
+    split_cell_list,
 )
 
 import logging
@@ -365,16 +372,238 @@ def _parse_skill_item(data, index):
     }, None
 
 
+def _grade_sheet_label(grade):
+    """Nome da série exatamente como está cadastrado no sistema."""
+    return (grade.name or "").strip()
+
+
+def _lookup_by_name(rows, token, label):
+    """
+    rows: lista de objetos com id e um texto de busca.
+    token pode ser UUID ou nome.
+    Retorna (objeto, erro).
+    """
+    text = (token or "").strip()
+    if not text:
+        return None, None
+    wanted_uuid = ensure_uuid(text)
+    if wanted_uuid:
+        for row in rows:
+            if str(row.id) == str(wanted_uuid) or str(row.id) == text:
+                return row, None
+        return None, f"{label} não encontrada: {text}"
+
+    folded = fold_text(text)
+    matches = [row for row in rows if fold_text(row._sheet_name) == folded]
+    if not matches and label == "Série":
+        matches = [row for row in rows if fold_text(row.name) == folded]
+    if not matches:
+        return None, f"{label} não encontrada: {text}"
+    if len(matches) > 1:
+        return None, f"{label} ambígua: {text}. Use o nome da lista da planilha"
+    return matches[0], None
+
+
+def _resolve_sheet_matrizes(cell):
+    names = split_cell_list(cell)
+    found = []
+    seen = set()
+    all_matrizes = Matriz.query.all()
+    for row in all_matrizes:
+        row._sheet_name = row.name
+    for name in names:
+        matriz, err = _lookup_by_name(all_matrizes, name, "Matriz")
+        if err:
+            return None, err
+        if matriz.id not in seen:
+            seen.add(matriz.id)
+            found.append(matriz)
+    return found, None
+
+
+def _find_existing_skill(code, subject_id):
+    query = Skill.query.filter(func.lower(Skill.code) == code.lower())
+    if subject_id:
+        query = query.filter(Skill.subject_id == str(subject_id))
+    else:
+        query = query.filter(or_(Skill.subject_id.is_(None), Skill.subject_id == ""))
+    matches = query.all()
+    if len(matches) > 1:
+        return None, "Há mais de uma habilidade com este código e disciplina"
+    if not matches:
+        return None, None
+    return matches[0], None
+
+
+def _import_skill_rows(rows):
+    """Aplica as linhas da planilha. Retorna o dicionário de resposta."""
+    subjects = Subject.query.all()
+    for subject in subjects:
+        subject._sheet_name = (subject.name or "").strip()
+    grades = Grade.query.all()
+    for grade in grades:
+        grade._sheet_name = _grade_sheet_label(grade)
+
+    created = []
+    updated = []
+    warnings = []
+    errors = []
+
+    for item in rows:
+        row_no = item["row"]
+        code = item.get("codigo") or ""
+        description = item.get("descricao") or ""
+        if not code:
+            errors.append({"row": row_no, "error": "codigo é obrigatório"})
+            continue
+        if not description:
+            errors.append({"row": row_no, "error": "descricao é obrigatória"})
+            continue
+
+        subject = None
+        if item.get("disciplina"):
+            subject, err = _lookup_by_name(subjects, item["disciplina"], "Disciplina")
+            if err:
+                errors.append({"row": row_no, "error": err})
+                continue
+        subject_id = str(subject.id) if subject else None
+
+        grade_uuids = []
+        grade_error = None
+        for grade_token in split_cell_list(item.get("serie")):
+            grade, err = _lookup_by_name(grades, grade_token, "Série")
+            if err:
+                grade_error = err
+                break
+            grade_uuids.append(grade.id)
+        if grade_error:
+            errors.append({"row": row_no, "error": grade_error})
+            continue
+
+        matrizes, matriz_err = _resolve_sheet_matrizes(item.get("matriz"))
+        if matriz_err:
+            errors.append({"row": row_no, "error": matriz_err})
+            continue
+
+        existing, find_err = _find_existing_skill(code, subject_id)
+        if find_err:
+            errors.append({"row": row_no, "error": find_err})
+            continue
+
+        if existing:
+            if not matrizes:
+                warnings.append({
+                    "row": row_no,
+                    "warning": f"Habilidade {code} já existe e a linha não trouxe matriz",
+                })
+                continue
+            current_ids = {m.id for m in (existing.matrizes or [])}
+            already = [m.name for m in matrizes if m.id in current_ids]
+            missing = [m for m in matrizes if m.id not in current_ids]
+            if not missing:
+                warnings.append({
+                    "row": row_no,
+                    "warning": (
+                        f"Habilidade {code} já possui a matriz "
+                        + ", ".join(already)
+                    ),
+                })
+                continue
+            for matriz in missing:
+                existing.matrizes.append(matriz)
+            updated.append(_skill_to_dict(existing))
+            if already:
+                warnings.append({
+                    "row": row_no,
+                    "warning": (
+                        f"Habilidade {code} já possuía a matriz "
+                        + ", ".join(already)
+                        + ". As demais foram acrescentadas"
+                    ),
+                })
+            continue
+
+        skill = Skill(code=code, description=description, subject_id=subject_id)
+        db.session.add(skill)
+        db.session.flush()
+        _attach_grades(skill, grade_uuids)
+        _attach_matrizes(skill, matrizes)
+        created.append(_skill_to_dict(skill))
+
+    return created, updated, warnings, errors
+
+
+@skill_bp.route('/skills/batch/template', methods=['GET'])
+@jwt_required()
+@role_required("admin", "professor", "coordenador", "diretor", "tecadm")
+def download_skills_batch_template():
+    """Gera a planilha base para o usuário preencher e enviar no lote."""
+    try:
+        # Mesma fonte de GET /subjects: só disciplinas cadastradas em public.subject.
+        subjects = [
+            ((subject.name or "").strip(), str(subject.id))
+            for subject in Subject.query.order_by(Subject.name.asc()).all()
+            if (subject.name or "").strip()
+        ]
+        grades = [
+            (_grade_sheet_label(grade), str(grade.id))
+            for grade in Grade.query.order_by(Grade.name.asc()).all()
+            if _grade_sheet_label(grade)
+        ]
+        matrizes = [
+            ((matriz.name or "").strip(), str(matriz.id))
+            for matriz in Matriz.query.order_by(Matriz.name.asc()).all()
+            if (matriz.name or "").strip()
+        ]
+        output = build_skill_template(subjects, grades, matrizes)
+        return send_file(
+            output,
+            mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            as_attachment=True,
+            download_name="modelo_habilidades.xlsx",
+        )
+    except Exception as e:
+        logging.error(f"Erro ao gerar planilha de habilidades: {str(e)}", exc_info=True)
+        return jsonify({"error": str(e)}), 500
+
+
 @skill_bp.route('/skills/batch', methods=['POST'])
 @jwt_required()
 @role_required("admin", "professor", "coordenador", "diretor", "tecadm")
 def create_skills_batch():
     """
-    Cria várias habilidades em lote via JSON.
-    Body: { "skills": [ { "code", "description", "subject_id?", "grade_id?", "matriz_ids?" }, ... ] }
+    Cria várias habilidades em lote via JSON ou planilha .xlsx.
+    JSON: { "skills": [ { "code", "description", "subject_id?", "grade_id?", "matriz_ids?" }, ... ] }
+    Planilha: multipart com o campo file. A coluna matriz é obrigatória; célula vazia entra sem matriz.
     Retorna lista de habilidades criadas e lista de erros por índice (itens inválidos são ignorados).
     """
     try:
+        upload = request.files.get("file") if request.files else None
+        if upload and upload.filename:
+            rows, sheet_err = read_skill_sheet(upload)
+            if sheet_err:
+                return jsonify({"error": sheet_err}), 400
+            created, updated, warnings, errors = _import_skill_rows(rows)
+            if not created and not updated:
+                db.session.rollback()
+                return jsonify({
+                    "error": "Nenhuma habilidade foi gravada",
+                    "errors": errors,
+                    "warnings": warnings,
+                }), 400
+            db.session.commit()
+            response = {
+                "created": created,
+                "updated": updated,
+                "count": len(created),
+                "updated_count": len(updated),
+            }
+            if errors:
+                response["errors"] = errors
+            if warnings:
+                response["warnings"] = warnings
+            return jsonify(response), 201
+
         data = request.get_json(silent=True)
         if not data:
             return jsonify({"error": "Corpo JSON obrigatório"}), 400

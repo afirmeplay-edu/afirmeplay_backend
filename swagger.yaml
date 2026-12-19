@@ -15394,12 +15394,29 @@ paths:
           $ref: '#/responses/NotFoundError'
         '500':
           $ref: '#/responses/InternalServerError'
+  /skills/batch/template:
+    get:
+      tags:
+        - Skills
+      summary: Baixa a planilha modelo para cadastrar habilidades em lote
+      responses:
+        '200':
+          description: Arquivo modelo_habilidades.xlsx
+        '401':
+          $ref: '#/responses/UnauthorizedError'
+        '403':
+          $ref: '#/responses/ForbiddenError'
+        '500':
+          $ref: '#/responses/InternalServerError'
   /skills/batch:
     post:
       tags:
         - Skills
-      summary: Cria várias habilidades em lote via JSON.
-      description: "Cria várias habilidades em lote via JSON. Body: { \"skills\": [ { \"code\", \"description\", \"subject_id?\", \"grade_id?\" }, ... ] } Retorna lista de habilidades criadas e lista de erros por índice (itens inválidos são ignorados)."
+      summary: Cria habilidades em lote via JSON ou planilha Excel.
+      description: >
+        JSON: { "skills": [ { "code", "description", "subject_id?", "grade_id?", "matriz_ids?" }, ... ] }.
+        Planilha: multipart com o campo file (.xlsx). A coluna matriz é obrigatória; célula vazia entra sem matriz.
+        Código já existente na mesma disciplina recebe a matriz nova. Matriz já ligada gera aviso.
       requestBody:
         required: false
         content:
@@ -15410,7 +15427,10 @@ paths:
           multipart/form-data:
             schema:
               type: object
-              additionalProperties: true
+              properties:
+                file:
+                  type: string
+                  format: binary
       responses:
         '200':
           description: Success

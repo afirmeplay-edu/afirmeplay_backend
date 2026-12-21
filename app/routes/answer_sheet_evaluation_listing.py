@@ -115,10 +115,12 @@ def obter_series_com_gabaritos_municipio(
         AnswerSheetGabarito.class_id.in_(class_ids_in_city),
         AnswerSheetGabarito.id.in_(gab_ids_from_results),
     ]
+    from app.services.application_cycle_service import apply_gabarito_year_filter
+
+    gab_query = apply_gabarito_year_filter(AnswerSheetGabarito.query.filter(or_(*conds)))
     gab_ids = [
         r[0]
-        for r in AnswerSheetGabarito.query.filter(or_(*conds))
-        .with_entities(AnswerSheetGabarito.id)
+        for r in gab_query.with_entities(AnswerSheetGabarito.id)
         .distinct()
         .all()
     ]
@@ -207,7 +209,9 @@ def obter_gabaritos_por_municipio(
         AnswerSheetGabarito.class_id.in_(class_ids_in_city),
         AnswerSheetGabarito.id.in_(gab_ids_from_results),
     ]
-    q = AnswerSheetGabarito.query.filter(or_(*conds))
+    from app.services.application_cycle_service import apply_gabarito_year_filter
+
+    q = apply_gabarito_year_filter(AnswerSheetGabarito.query.filter(or_(*conds)))
     q = q.outerjoin(Test, AnswerSheetGabarito.test_id == Test.id).filter(
         or_(
             AnswerSheetGabarito.test_id.is_(None),
@@ -400,6 +404,10 @@ def obter_escolas_por_gabarito(
     gab = AnswerSheetGabarito.query.get(gabarito_id)
     if not gab:
         return []
+    from app.services.application_cycle_service import gabarito_matches_request_year
+
+    if not gabarito_matches_request_year(str(gab.id)):
+        return []
 
     classes = answer_sheet_target_classes_visible_for_user(gab, user, permissao, municipio_id)
     school_ids = {c.school_id for c in classes if getattr(c, "school_id", None)}
@@ -428,6 +436,10 @@ def obter_series_por_gabarito_escola(
     gab = AnswerSheetGabarito.query.get(gabarito_id)
     if not gab:
         return []
+    from app.services.application_cycle_service import gabarito_matches_request_year
+
+    if not gabarito_matches_request_year(str(gab.id)):
+        return []
 
     classes = answer_sheet_target_classes_visible_for_user(gab, user, permissao, municipio_id)
     classes = [c for c in classes if str(c.school_id) == str(escola_id)]
@@ -454,6 +466,10 @@ def obter_turmas_por_gabarito_escola_serie(
 
     gab = AnswerSheetGabarito.query.get(gabarito_id)
     if not gab:
+        return []
+    from app.services.application_cycle_service import gabarito_matches_request_year
+
+    if not gabarito_matches_request_year(str(gab.id)):
         return []
 
     classes = answer_sheet_target_classes_visible_for_user(gab, user, permissao, municipio_id)
@@ -483,6 +499,10 @@ def obter_series_por_gabarito_municipio(
     gab = AnswerSheetGabarito.query.get(gabarito_id)
     if not gab:
         return []
+    from app.services.application_cycle_service import gabarito_matches_request_year
+
+    if not gabarito_matches_request_year(str(gab.id)):
+        return []
 
     classes = answer_sheet_target_classes_visible_for_user(gab, user, permissao, municipio_id)
     grade_ids = {c.grade_id for c in classes if getattr(c, "grade_id", None)}
@@ -509,6 +529,10 @@ def obter_turmas_por_gabarito_serie_municipio(
     gab = AnswerSheetGabarito.query.get(gabarito_id)
     if not gab:
         return []
+    from app.services.application_cycle_service import gabarito_matches_request_year
+
+    if not gabarito_matches_request_year(str(gab.id)):
+        return []
 
     classes = answer_sheet_target_classes_visible_for_user(gab, user, permissao, municipio_id)
     turmas = [c for c in classes if str(c.grade_id) == str(serie_id)]
@@ -526,8 +550,15 @@ def results_for_listing_filters(
     turma: Optional[str],
     allowed_class_ids: Optional[Set[str]] = None,
 ) -> List[AnswerSheetResult]:
+    from app.services.application_cycle_service import scope_answer_sheet_query
+
+    q = scope_answer_sheet_query(
+        AnswerSheetResult.query.filter_by(gabarito_id=gabarito_id),
+        AnswerSheetResult,
+        gabarito_id,
+    )
     q = (
-        AnswerSheetResult.query.filter_by(gabarito_id=gabarito_id)
+        q
         .join(Student, AnswerSheetResult.student_id == Student.id)
         .join(Class, Student.class_id == Class.id)
         .join(School, Class._school_id == School.id)
@@ -914,8 +945,14 @@ def answer_sheet_results_for_detail(
     def _by_class_ids(class_ids: List[Any]) -> List[AnswerSheetResult]:
         if not class_ids:
             return []
+        from app.services.application_cycle_service import scope_answer_sheet_query
+
         return (
-            AnswerSheetResult.query.filter_by(gabarito_id=gab.id)
+            scope_answer_sheet_query(
+                AnswerSheetResult.query.filter_by(gabarito_id=gab.id),
+                AnswerSheetResult,
+                gab.id,
+            )
             .options(joinedload(AnswerSheetResult.student))
             .join(Student, AnswerSheetResult.student_id == Student.id)
             .filter(Student.class_id.in_(class_ids))

@@ -114,6 +114,7 @@ def carregar_universo_das_provas(
     parear: bool = False,
     class_ids: Optional[Iterable[Any]] = None,
     school_ids: Optional[Iterable[Any]] = None,
+    application_ids: Optional[Sequence[Any]] = None,
 ):
     """Matrícula, notas e censo para uma ou mais provas (união de turmas/alunos).
 
@@ -122,13 +123,22 @@ def carregar_universo_das_provas(
     from app.models.classTest import ClassTest
     from app.models.evaluationResult import EvaluationResult
     from app.models.student import Student
+    from app.services.application_cycle_service import apply_cycle_filter
     from app.services.participation_census_shadow import montar_censo_carregado
 
     ids = _ids_unicos_ordenados(test_ids)
     if not ids:
         return [], [], None
 
-    class_tests = ClassTest.query.filter(ClassTest.test_id.in_(ids)).all()
+    class_q = ClassTest.query.filter(ClassTest.test_id.in_(ids))
+    class_q = apply_cycle_filter(
+        class_q,
+        ClassTest.application_id,
+        application_ids,
+        test_column=ClassTest.test_id,
+        test_ids=ids,
+    )
+    class_tests = class_q.all()
     if class_ids is not None:
         permitidas = {str(item) for item in class_ids if item}
         class_tests = [
@@ -158,14 +168,18 @@ def carregar_universo_das_provas(
             if str(getattr(item, "class_id", "") or "") in turmas_restantes
         ]
     student_ids = [student.id for student in students]
-    results = (
-        EvaluationResult.query.filter(
-            EvaluationResult.test_id.in_(ids),
-            EvaluationResult.student_id.in_(student_ids),
-        ).all()
-        if student_ids
-        else []
+    results_q = EvaluationResult.query.filter(
+        EvaluationResult.test_id.in_(ids),
+        EvaluationResult.student_id.in_(student_ids),
     )
+    results_q = apply_cycle_filter(
+        results_q,
+        EvaluationResult.application_id,
+        application_ids,
+        test_column=EvaluationResult.test_id,
+        test_ids=ids,
+    )
+    results = results_q.all() if student_ids else []
     notas = resultados_para_notas(
         ids, students, results, alunos_filtro, parear=parear
     )
@@ -191,6 +205,7 @@ def carregar_universo_da_prova(
     parear: bool = False,
     class_ids: Optional[Iterable[Any]] = None,
     school_ids: Optional[Iterable[Any]] = None,
+    application_ids: Optional[Sequence[Any]] = None,
 ):
     """Compat: uma prova. Preferir ``carregar_universo_das_provas`` para pacotes."""
     return carregar_universo_das_provas(
@@ -200,4 +215,5 @@ def carregar_universo_da_prova(
         parear=parear,
         class_ids=class_ids,
         school_ids=school_ids,
+        application_ids=application_ids,
     )

@@ -307,8 +307,36 @@ def build_bundle_response(
             build_tests_questions_payload(tests_map)
         )
         form_content_versions = build_forms_content_versions(forms_map)
-        links_out = [{"student_id": a, "test_id": b} for a, b in student_links]
-        gabarito_links_out = [{"student_id": a, "gabarito_id": b} for a, b in student_gabarito_links]
+        links_out = []
+        for a, b in student_links:
+            item = {"student_id": a, "test_id": b}
+            try:
+                from app.models.student import Student as _Student
+                from app.services.application_cycle_service import resolve_student_application
+
+                student = _Student.query.get(a)
+                cycle, _ct, _ol = (
+                    resolve_student_application(student, b) if student else (None, None, None)
+                )
+                if cycle is not None:
+                    item["application_id"] = cycle.id
+                    item["year"] = cycle.year
+            except Exception:
+                pass
+            links_out.append(item)
+        gabarito_links_out = []
+        for a, b in student_gabarito_links:
+            item = {"student_id": a, "gabarito_id": b}
+            try:
+                from app.services.application_cycle_service import resolve_answer_sheet_application
+
+                sheet = resolve_answer_sheet_application(b)
+                if sheet is not None:
+                    item["application_id"] = sheet.id
+                    item["year"] = sheet.year
+            except Exception:
+                pass
+            gabarito_links_out.append(item)
         student_form_links_out = [{"student_id": a, "form_id": b} for a, b in student_form_links]
         user_form_links_out = [{"user_id": a, "form_id": b} for a, b in user_form_links]
         students, total_students, total_pages = serialize_students_page(

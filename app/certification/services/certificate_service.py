@@ -584,8 +584,14 @@ class CertificateService:
             certificate_status.
         """
         try:
+            from app.services.application_cycle_service import cycle_filter_from_request
+
             results = (
-                EvaluationResult.query.filter_by(test_id=evaluation_id)
+                cycle_filter_from_request(
+                    EvaluationResult.query.filter_by(test_id=evaluation_id),
+                    EvaluationResult,
+                    [str(evaluation_id)],
+                )
                 .filter(EvaluationResult.grade >= 6.0)
                 .options(
                     joinedload(EvaluationResult.student).options(
@@ -973,10 +979,25 @@ class CertificateService:
                         continue
                     
                     # Verificar se certificado já existe
-                    existing_certificate = Certificate.query.filter_by(
-                        student_id=student_id,
-                        evaluation_id=evaluation_id
-                    ).first()
+                    application_id = getattr(result, "application_id", None)
+                    existing_certificate = None
+                    if application_id:
+                        existing_certificate = Certificate.query.filter_by(
+                            student_id=student_id,
+                            application_id=application_id,
+                        ).first()
+                    if existing_certificate is None:
+                        existing_certificate = Certificate.query.filter_by(
+                            student_id=student_id,
+                            evaluation_id=evaluation_id
+                        ).first()
+                        if (
+                            existing_certificate
+                            and application_id
+                            and getattr(existing_certificate, "application_id", None)
+                            and str(existing_certificate.application_id) != str(application_id)
+                        ):
+                            existing_certificate = None
                     
                     if existing_certificate:
                         # Atualizar certificado existente
@@ -992,6 +1013,7 @@ class CertificateService:
                             student_id=student_id,
                             student_name=student.name,
                             evaluation_id=evaluation_id,
+                            application_id=getattr(result, "application_id", None),
                             evaluation_title=evaluation_title,
                             grade=result.grade,
                             template_id=template.id,

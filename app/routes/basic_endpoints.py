@@ -2428,7 +2428,13 @@ def export_evaluation_results(evaluation_id):
         if not evaluation:
             return jsonify({"error": "Avaliação não encontrada"}), 404
         
-        sessions = TestSession.query.filter_by(test_id=evaluation_id).filter(
+        from app.services.application_cycle_service import cycle_filter_from_request
+
+        sessions = cycle_filter_from_request(
+            TestSession.query.filter_by(test_id=evaluation_id),
+            TestSession,
+            [str(evaluation_id)],
+        ).filter(
             TestSession.submitted_at.isnot(None)
         ).all()
         

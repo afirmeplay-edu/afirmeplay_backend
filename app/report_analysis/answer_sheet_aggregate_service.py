@@ -78,11 +78,15 @@ class AnswerSheetReportAggregateService:
         cls, gabarito_id: str, scope_type: str = "overall", scope_id: Optional[str] = None
     ) -> Optional[AnswerSheetReportAggregate]:
         scope_type, scope_id = cls._normalize_scope(scope_type, scope_id)
-        return AnswerSheetReportAggregate.query.filter_by(
+        query = AnswerSheetReportAggregate.query.filter_by(
             gabarito_id=gabarito_id,
             scope_type=scope_type,
             scope_id=scope_id,
-        ).first()
+        )
+        from app.services.application_cycle_service import scope_answer_sheet_query
+
+        query = scope_answer_sheet_query(query, AnswerSheetReportAggregate, gabarito_id)
+        return query.first()
 
     @classmethod
     def get_payload(
@@ -144,8 +148,22 @@ class AnswerSheetReportAggregateService:
         scope_type, scope_id = cls._normalize_scope(scope_type, scope_id)
         aggregate = cls.get(gabarito_id, scope_type, scope_id)
         if not aggregate:
+            application_id = None
+            try:
+                from app.services.application_cycle_service import (
+                    resolve_answer_sheet_application,
+                )
+
+                application = resolve_answer_sheet_application(
+                    gabarito_id, create_if_missing=True
+                )
+                if application is not None:
+                    application_id = application.id
+            except Exception:
+                application_id = None
             aggregate = AnswerSheetReportAggregate(
                 gabarito_id=gabarito_id,
+                application_id=application_id,
                 scope_type=scope_type,
                 scope_id=scope_id,
             )
@@ -212,7 +230,13 @@ class AnswerSheetReportAggregateService:
 
     @classmethod
     def mark_all_dirty_for_gabarito(cls, gabarito_id: str, commit: bool = True) -> None:
-        rows = AnswerSheetReportAggregate.query.filter_by(gabarito_id=gabarito_id).all()
+        from app.services.application_cycle_service import scope_answer_sheet_query
+
+        rows = scope_answer_sheet_query(
+            AnswerSheetReportAggregate.query.filter_by(gabarito_id=gabarito_id),
+            AnswerSheetReportAggregate,
+            gabarito_id,
+        ).all()
         for row in rows:
             row.mark_dirty()
             row.mark_ai_dirty()

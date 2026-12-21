@@ -17,6 +17,12 @@ class AnswerSheetReportAggregate(db.Model):
         nullable=False,
         index=True,
     )
+    application_id = db.Column(
+        db.String,
+        db.ForeignKey("tenant.answer_sheet_applications.id"),
+        nullable=True,
+        index=True,
+    )
     scope_type = db.Column(db.String(32), nullable=False, index=True)
     scope_id = db.Column(db.String, nullable=True, index=True)
     payload = db.Column(db.JSON, nullable=False, default=dict)
@@ -38,10 +44,10 @@ class AnswerSheetReportAggregate(db.Model):
 
     __table_args__ = (
         db.UniqueConstraint(
-            "gabarito_id",
+            "application_id",
             "scope_type",
             "scope_id",
-            name="uq_answer_sheet_report_aggregate_scope",
+            name="uq_answer_sheet_report_aggregate_application_scope",
         ),
         {"schema": "tenant"},
     )

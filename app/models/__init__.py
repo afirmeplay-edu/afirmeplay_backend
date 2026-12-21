@@ -12,6 +12,8 @@ from .classSubject import ClassSubject
 from .classTest import ClassTest
 from .studentTestOlimpics import StudentTestOlimpics
 from .test import Test
+from .testApplication import TestApplication
+from .answerSheetApplication import AnswerSheetApplication
 from .testQuestion import TestQuestion
 from .educationStage import EducationStage
 from .grades import Grade

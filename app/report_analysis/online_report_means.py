@@ -154,11 +154,15 @@ def build_online_proficiencia_nota(
         except Exception:
             pass
 
-    evaluation_results = (
-        EvaluationResult.query.options(joinedload(EvaluationResult.student))
-        .filter_by(test_id=str(evaluation_id))
-        .all()
-    )
+    from app.services.application_cycle_service import cycle_filter_from_request
+
+    evaluation_results = cycle_filter_from_request(
+        EvaluationResult.query.options(joinedload(EvaluationResult.student)).filter_by(
+            test_id=str(evaluation_id)
+        ),
+        EvaluationResult,
+        [str(evaluation_id)],
+    ).all()
 
     # Universo ADAP/regular via serviço central (não reimplementar filtro aqui).
     from app.services.alunos_resultado_filtro import aplicar_universo_alunos

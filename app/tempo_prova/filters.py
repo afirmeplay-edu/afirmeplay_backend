@@ -54,6 +54,9 @@ def obter_alunos(
         .filter(_filtros_avaliacao_permitida())
         .filter(Student.class_id == Class.id)
     )
+    from app.services.application_cycle_service import apply_class_test_year_filter
+
+    query = apply_class_test_year_filter(query)
     if escola_ids:
         query = query.filter(School.id.in_([str(e) for e in escola_ids]))
     if serie_ids:

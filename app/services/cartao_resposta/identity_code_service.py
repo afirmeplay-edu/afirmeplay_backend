@@ -125,6 +125,8 @@ def allocate_code(
     *,
     gabarito_id: Optional[str] = None,
     test_id: Optional[str] = None,
+    application_id: Optional[str] = None,
+    answer_sheet_application_id: Optional[str] = None,
 ) -> str:
     """
     Garante 1 code : 1 aluno : 1 gabarito|prova.
@@ -151,13 +153,37 @@ def allocate_code(
 
     try:
         if k == KIND_GABARITO:
-            existing = AnswerSheetIdentityCode.query.filter_by(
+            if not answer_sheet_application_id:
+                from app.services.application_cycle_service import (
+                    resolve_answer_sheet_application,
+                )
+
+                sheet_app = resolve_answer_sheet_application(
+                    gid, create_if_missing=True
+                )
+                answer_sheet_application_id = getattr(sheet_app, "id", None)
+            q = AnswerSheetIdentityCode.query.filter_by(
                 student_id=sid, gabarito_id=gid
-            ).first()
+            )
+            if answer_sheet_application_id:
+                q = q.filter(
+                    AnswerSheetIdentityCode.answer_sheet_application_id
+                    == answer_sheet_application_id
+                )
+            existing = q.first()
         else:
-            existing = AnswerSheetIdentityCode.query.filter_by(
-                student_id=sid, test_id=tid
-            ).first()
+            if not application_id and tid:
+                from app.services.application_cycle_service import (
+                    get_or_create_test_application,
+                    suggested_year,
+                )
+
+                cycle, _ = get_or_create_test_application(tid, suggested_year())
+                application_id = cycle.id
+            q = AnswerSheetIdentityCode.query.filter_by(student_id=sid, test_id=tid)
+            if application_id:
+                q = q.filter(AnswerSheetIdentityCode.application_id == application_id)
+            existing = q.first()
     except Exception as e:
         _safe_rollback()
         _raise_if_missing_table(e)
@@ -183,6 +209,8 @@ def allocate_code(
             student_id=sid,
             gabarito_id=gid,
             test_id=tid,
+            application_id=application_id,
+            answer_sheet_application_id=answer_sheet_application_id,
         )
         db.session.add(row)
         db.session.commit()
@@ -194,13 +222,24 @@ def allocate_code(
         # Corrida: outro worker pode ter inserido o par 1:1:1
         try:
             if k == KIND_GABARITO:
-                again = AnswerSheetIdentityCode.query.filter_by(
+                again_q = AnswerSheetIdentityCode.query.filter_by(
                     student_id=sid, gabarito_id=gid
-                ).first()
+                )
+                if answer_sheet_application_id:
+                    again_q = again_q.filter(
+                        AnswerSheetIdentityCode.answer_sheet_application_id
+                        == answer_sheet_application_id
+                    )
+                again = again_q.first()
             else:
-                again = AnswerSheetIdentityCode.query.filter_by(
+                again_q = AnswerSheetIdentityCode.query.filter_by(
                     student_id=sid, test_id=tid
-                ).first()
+                )
+                if application_id:
+                    again_q = again_q.filter(
+                        AnswerSheetIdentityCode.application_id == application_id
+                    )
+                again = again_q.first()
         except Exception as lookup_err:
             _safe_rollback()
             _raise_if_missing_table(lookup_err)

@@ -138,6 +138,9 @@ def obter_avaliacoes(
     query = _apply_role_class_school_filters(query, user, permissao)
     if escola_ids:
         query = query.filter(School.id.in_([str(e) for e in escola_ids]))
+    from app.services.application_cycle_service import apply_class_test_year_filter
+
+    query = apply_class_test_year_filter(query)
 
     rows = query.distinct().all()
     return _format_avaliacoes(rows)
@@ -207,6 +210,9 @@ def obter_escolas(
         .filter(Test.id.in_([str(a) for a in avaliacao_ids]))
         .filter(_filtros_avaliacao_permitida())
     )
+    from app.services.application_cycle_service import apply_class_test_year_filter
+
+    query = apply_class_test_year_filter(query)
     query = _apply_role_class_school_filters(query, user, permissao)
     rows = query.distinct().order_by(School.name.asc()).all()
     return [{"id": str(r[0]), "nome": r[1]} for r in rows]
@@ -233,6 +239,9 @@ def obter_series(
         .filter(Test.id.in_([str(a) for a in avaliacao_ids]))
         .filter(_filtros_avaliacao_permitida())
     )
+    from app.services.application_cycle_service import apply_class_test_year_filter
+
+    query = apply_class_test_year_filter(query)
     if escola_ids:
         query = query.filter(School.id.in_([str(e) for e in escola_ids]))
     query = _apply_role_class_school_filters(query, user, permissao)
@@ -262,6 +271,9 @@ def obter_turmas(
         .filter(Test.id.in_([str(a) for a in avaliacao_ids]))
         .filter(_filtros_avaliacao_permitida())
     )
+    from app.services.application_cycle_service import apply_class_test_year_filter
+
+    query = apply_class_test_year_filter(query)
     if escola_ids:
         query = query.filter(School.id.in_([str(e) for e in escola_ids]))
     if serie_ids:

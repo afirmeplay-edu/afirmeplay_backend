@@ -13,6 +13,9 @@ class PhysicalTestForm(db.Model):
 
     id = db.Column(db.String, primary_key=True, default=lambda: str(uuid.uuid4()))
     test_id = db.Column(db.String, db.ForeignKey('tenant.test.id'), nullable=False)
+    application_id = db.Column(
+        db.String, db.ForeignKey('tenant.test_applications.id'), nullable=True, index=True
+    )
     student_id = db.Column(db.String, db.ForeignKey('tenant.student.id'), nullable=False)
     class_test_id = db.Column(db.String, db.ForeignKey('tenant.class_test.id'), nullable=False)
     

@@ -189,10 +189,16 @@ class EvaluationResultService:
                 return None
             
             # Buscar respostas do aluno
-            raw_answers = StudentAnswer.query.filter_by(
-                test_id=test_id,
-                student_id=student_id
-            ).all()
+            from app.models.testSession import TestSession
+            from app.services.application_cycle_service import (
+                answers_query,
+                application_id_from_session,
+                find_evaluation_result,
+            )
+
+            session_row = TestSession.query.get(session_id)
+            application_id = application_id_from_session(session_row)
+            raw_answers = answers_query(student_id, test_id, application_id).all()
 
             # Deduplicar por questão: manter a resposta mais recente por question_id
             answers_by_question: Dict[str, StudentAnswer] = {}
@@ -357,10 +363,7 @@ class EvaluationResultService:
                     }
             
             # Verificar se já existe resultado para este aluno neste teste
-            existing_result = EvaluationResult.query.filter_by(
-                test_id=test_id,
-                student_id=student_id
-            ).first()
+            existing_result = find_evaluation_result(student_id, test_id, application_id)
 
             student_obj = Student.query.get(student_id)
             from app.services.evaluation_result_snapshot import build_placement_snapshots_from_student
@@ -398,6 +401,7 @@ class EvaluationResultService:
                 # Criar novo resultado
                 evaluation_result = EvaluationResult(
                     test_id=test_id,
+                    application_id=application_id,
                     student_id=student_id,
                     session_id=session_id,
                     correct_answers=correct_answers,
@@ -532,7 +536,9 @@ class EvaluationResultService:
                 student_ids_for_class_group_with_snapshots,
             )
 
-            class_tests = ClassTest.query.filter_by(test_id=test_id).all()
+            from app.services.application_cycle_service import report_class_tests
+
+            class_tests = report_class_tests(test_id)
             class_ids = [ct.class_id for ct in class_tests]
             
             if not class_ids:
@@ -718,7 +724,9 @@ class EvaluationResultService:
 
                 escopo_calculo = _determinar_escopo_calculo(scope_info, nivel_granularidade)
                 alunos_escopo = _buscar_alunos_por_escopo(escopo_calculo)
-                class_tests_ct = ClassTest.query.filter_by(test_id=str(test_id)).all()
+                from app.services.application_cycle_service import report_class_tests
+
+                class_tests_ct = report_class_tests(test_id)
                 class_ids_ct = [ct.class_id for ct in class_tests_ct]
                 base_ids = [aluno.id for aluno in alunos_escopo] if alunos_escopo else []
                 merged = merge_participant_student_ids(
@@ -753,10 +761,19 @@ class EvaluationResultService:
                 # Sem filtros de granularidade, buscar todos os resultados
                 from app.models.classTest import ClassTest
 
-                results = EvaluationResult.query.filter_by(test_id=test_id).all()
+                from app.services.application_cycle_service import (
+                    cycle_filter_from_request,
+                    report_class_tests,
+                )
+
+                results = cycle_filter_from_request(
+                    EvaluationResult.query.filter_by(test_id=test_id),
+                    EvaluationResult,
+                    [str(test_id)],
+                ).all()
                 class_ids = [
                     ct.class_id
-                    for ct in ClassTest.query.filter_by(test_id=str(test_id)).all()
+                    for ct in report_class_tests(test_id)
                     if ct.class_id
                 ]
                 if class_ids:
@@ -939,10 +956,11 @@ class EvaluationResultService:
             Dicionário com resultado do aluno ou None se não encontrado
         """
         try:
-            result = EvaluationResult.query.filter_by(
-                test_id=test_id,
-                student_id=student_id
-            ).first()
+            from app.services.application_cycle_service import find_evaluation_result, resolve_report_application_ids
+
+            application_ids = resolve_report_application_ids([test_id])
+            application_id = application_ids[0] if application_ids else None
+            result = find_evaluation_result(student_id, test_id, application_id)
             
             if not result:
                 return None
@@ -965,7 +983,13 @@ class EvaluationResultService:
             Lista com resultados de todos os alunos
         """
         try:
-            results = EvaluationResult.query.filter_by(test_id=test_id).all()
+            from app.services.application_cycle_service import cycle_filter_from_request
+
+            results = cycle_filter_from_request(
+                EvaluationResult.query.filter_by(test_id=test_id),
+                EvaluationResult,
+                [str(test_id)],
+            ).all()
             return [result.to_dict() for result in results]
             
         except Exception as e:

@@ -21,6 +21,7 @@ Restore:
 from __future__ import annotations
 
 import argparse
+import os
 import json
 import logging
 import sys
@@ -122,9 +123,32 @@ def _recalculate_test(
     backup_dir: Path,
     city_id: str,
 ) -> Tuple[int, int, int, int, Path]:
-    results = EvaluationResult.query.filter_by(test_id=test_id).all()
+    query = EvaluationResult.query.filter_by(test_id=test_id)
+    application_id = os.environ.get("APPLICATION_ID")
+    year = os.environ.get("APPLICATION_YEAR")
+    if application_id:
+        query = query.filter(EvaluationResult.application_id == str(application_id))
+    elif year:
+        from app.models.testApplication import TestApplication
+
+        apps = TestApplication.query.filter_by(test_id=str(test_id), year=int(year)).all()
+        if not apps:
+            raise ValueError("Nenhuma aplicação encontrada para o ano informado.")
+        query = query.filter(EvaluationResult.application_id.in_([a.id for a in apps]))
+    else:
+        from app.models.testApplication import TestApplication
+
+        years = {
+            row.year
+            for row in TestApplication.query.filter_by(test_id=str(test_id)).all()
+        }
+        if len(years) > 1:
+            raise ValueError(
+                "A prova possui mais de um ciclo. Informe APPLICATION_YEAR ou APPLICATION_ID."
+            )
+    results = query.all()
     if not results:
-        raise ValueError("Nenhum EvaluationResult encontrado para o test_id informado.")
+        raise ValueError("Nenhum EvaluationResult encontrado para o ciclo informado.")
 
     schema = city_id_to_schema_name(city_id)
     backup_path = _write_backup(

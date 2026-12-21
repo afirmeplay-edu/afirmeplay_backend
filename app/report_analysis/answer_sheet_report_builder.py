@@ -212,8 +212,15 @@ def question_skills_map_for_answer_sheet(gabarito: AnswerSheetGabarito) -> Dict[
 def _fetch_results_scoped(
     gabarito_id: str, scope_type: str, scope_ref_id: Optional[str]
 ) -> List[AnswerSheetResult]:
+    from app.services.application_cycle_service import scope_answer_sheet_query
+
+    q = scope_answer_sheet_query(
+        AnswerSheetResult.query.filter_by(gabarito_id=gabarito_id),
+        AnswerSheetResult,
+        gabarito_id,
+    )
     q = (
-        AnswerSheetResult.query.filter_by(gabarito_id=gabarito_id)
+        q
         .options(
             joinedload(AnswerSheetResult.student).joinedload(Student.class_).joinedload(Class.grade)
         )

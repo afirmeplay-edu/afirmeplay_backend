@@ -12,6 +12,9 @@ class TestSession(db.Model):
     id = db.Column(db.String, primary_key=True, default=lambda: str(uuid.uuid4()))
     student_id = db.Column(db.String, db.ForeignKey('tenant.student.id'), nullable=False)
     test_id = db.Column(db.String, db.ForeignKey('tenant.test.id'), nullable=False)
+    application_id = db.Column(
+        db.String, db.ForeignKey('tenant.test_applications.id'), nullable=True, index=True
+    )
     
     # Controle de tempo simplificado
     started_at = db.Column(db.TIMESTAMP, nullable=True)  # Quando o aluno iniciou

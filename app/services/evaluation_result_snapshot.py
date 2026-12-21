@@ -24,6 +24,22 @@ from app.models.studentClass import Class
 from app.utils.uuid_helpers import ensure_uuid
 
 
+def _scope_evaluation_results(query, test_ids):
+    from app.services.application_cycle_service import (
+        apply_cycle_filter,
+        resolve_report_application_ids,
+    )
+
+    ids = [str(item) for item in (test_ids or []) if item]
+    return apply_cycle_filter(
+        query,
+        EvaluationResult.application_id,
+        resolve_report_application_ids(ids),
+        test_column=EvaluationResult.test_id,
+        test_ids=ids,
+    )
+
+
 def build_placement_snapshots_from_student(student: Student) -> Dict[str, Any]:
     """
     Lê a colocação atual do aluno (e matrícula vigente) para gravar em novo EvaluationResult.
@@ -186,7 +202,7 @@ def load_internal_transfer_ids_to_exclude(
     if not school_ids:
         return set()
 
-    rows = (
+    rows_q = (
         db.session.query(
             EvaluationResult.student_id,
             EvaluationResult.school_id_snapshot,
@@ -195,8 +211,8 @@ def load_internal_transfer_ids_to_exclude(
         .filter(EvaluationResult.test_id.in_(test_list))
         .filter(EvaluationResult.student_id.in_(roster_list))
         .filter(EvaluationResult.school_id_snapshot.in_(list(school_ids)))
-        .all()
     )
+    rows = _scope_evaluation_results(rows_q, test_list).all()
     return internal_transfer_ids_outside_class_group(
         set(roster_list),
         {str(item) for item in class_ids_clean},
@@ -219,7 +235,19 @@ def merge_participant_student_ids(
         return set(base_student_ids)
 
     snap_expr = snapshot_scope_filter_expression(escopo_calculo, class_ids)
+    from app.services.application_cycle_service import (
+        apply_cycle_filter,
+        resolve_report_application_ids,
+    )
+
     q = db.session.query(EvaluationResult.student_id).filter(EvaluationResult.test_id.in_(test_ids))
+    q = apply_cycle_filter(
+        q,
+        EvaluationResult.application_id,
+        resolve_report_application_ids(test_ids),
+        test_column=EvaluationResult.test_id,
+        test_ids=test_ids,
+    )
     if snap_expr is not None:
         q = q.filter(snap_expr)
     rows = q.distinct().all()
@@ -248,7 +276,19 @@ def query_evaluation_results_for_stats(
     Query de EvaluationResult para estatísticas: inclui snapshots no escopo
     OU linhas legadas sem snapshot ligadas a alunos ainda no recorte base.
     """
+    from app.services.application_cycle_service import (
+        apply_cycle_filter,
+        resolve_report_application_ids,
+    )
+
     q = EvaluationResult.query.filter(EvaluationResult.test_id.in_(test_ids))
+    q = apply_cycle_filter(
+        q,
+        EvaluationResult.application_id,
+        resolve_report_application_ids(test_ids),
+        test_column=EvaluationResult.test_id,
+        test_ids=test_ids,
+    )
     snap_expr = snapshot_scope_filter_expression(escopo_calculo, class_ids)
     # Legado sem snapshot NÃO entra na agregação por turma/matrícula atual
     # (bucket explícito via ``query_legacy_results_without_snapshot``).
@@ -265,7 +305,19 @@ def query_evaluation_results_for_class_group(
     base_student_ids: List[str],
 ) -> Any:
     """Grupo de turmas (class_tests): só snapshot de turma (legado fora da agregação)."""
+    from app.services.application_cycle_service import (
+        apply_cycle_filter,
+        resolve_report_application_ids,
+    )
+
     q = EvaluationResult.query.filter(EvaluationResult.test_id == evaluation_id)
+    q = apply_cycle_filter(
+        q,
+        EvaluationResult.application_id,
+        resolve_report_application_ids([evaluation_id]),
+        test_column=EvaluationResult.test_id,
+        test_ids=[evaluation_id],
+    )
     if class_ids:
         q = q.filter(EvaluationResult.class_id_snapshot.in_(class_ids))
     else:
@@ -288,10 +340,13 @@ def query_legacy_results_without_snapshot(
         if len(test_ids) == 1
         else EvaluationResult.test_id.in_(test_ids)
     )
-    return EvaluationResult.query.filter(
-        test_filter,
-        EvaluationResult.school_id_snapshot.is_(None),
-        EvaluationResult.class_id_snapshot.is_(None),
+    return _scope_evaluation_results(
+        EvaluationResult.query.filter(
+            test_filter,
+            EvaluationResult.school_id_snapshot.is_(None),
+            EvaluationResult.class_id_snapshot.is_(None),
+        ),
+        test_ids,
     )
 
 
@@ -316,9 +371,12 @@ def municipal_evaluation_results_query(
         else EvaluationResult.test_id.in_(test_ids)
     )
     in_city_schools = db.session.query(School.id).filter(School.city_id == city_id)
-    return EvaluationResult.query.filter(
-        test_filter,
-        EvaluationResult.school_id_snapshot.in_(in_city_schools),
+    return _scope_evaluation_results(
+        EvaluationResult.query.filter(
+            test_filter,
+            EvaluationResult.school_id_snapshot.in_(in_city_schools),
+        ),
+        test_ids,
     )
 
 
@@ -334,7 +392,19 @@ def class_ids_for_evaluation_in_scope(
     if effective_restrict is None:
         effective_restrict = escopo_calculo.get("restrict_class_ids")
 
+    from app.services.application_cycle_service import (
+        apply_cycle_filter,
+        resolve_report_application_ids,
+    )
+
     q = ClassTest.query.filter(ClassTest.test_id == str(evaluation_id))
+    q = apply_cycle_filter(
+        q,
+        ClassTest.application_id,
+        resolve_report_application_ids([str(evaluation_id)]),
+        test_column=ClassTest.test_id,
+        test_ids=[str(evaluation_id)],
+    )
     if effective_restrict is not None:
         if not effective_restrict:
             return []
@@ -555,9 +625,12 @@ def student_ids_for_class_group_with_snapshots(
     base_student_ids: Set[str],
 ) -> Set[str]:
     extra = (
-        db.session.query(EvaluationResult.student_id)
-        .filter(EvaluationResult.test_id == evaluation_id)
-        .filter(EvaluationResult.class_id_snapshot.in_(class_ids))
+        _scope_evaluation_results(
+            db.session.query(EvaluationResult.student_id)
+            .filter(EvaluationResult.test_id == evaluation_id)
+            .filter(EvaluationResult.class_id_snapshot.in_(class_ids)),
+            [evaluation_id],
+        )
         .distinct()
         .all()
     )

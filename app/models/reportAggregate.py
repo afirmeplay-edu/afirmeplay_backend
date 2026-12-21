@@ -9,6 +9,9 @@ class ReportAggregate(db.Model):
 
     id = db.Column(db.String, primary_key=True, default=lambda: str(uuid.uuid4()))
     test_id = db.Column(db.String, db.ForeignKey('tenant.test.id'), nullable=False, index=True)
+    application_id = db.Column(
+        db.String, db.ForeignKey('tenant.test_applications.id'), nullable=True, index=True
+    )
     scope_type = db.Column(db.String(32), nullable=False, index=True)
     scope_id = db.Column(db.String, nullable=True, index=True)
     payload = db.Column(db.JSON, nullable=False, default=dict)
@@ -30,7 +33,9 @@ class ReportAggregate(db.Model):
     is_dirty = db.Column(db.Boolean, nullable=False, default=False)
 
     __table_args__ = (
-        db.UniqueConstraint('test_id', 'scope_type', 'scope_id', name='uq_report_aggregate_scope'),
+        db.UniqueConstraint(
+            'application_id', 'scope_type', 'scope_id', name='uq_report_aggregate_application_scope'
+        ),
         {"schema": "tenant"},
     )
 

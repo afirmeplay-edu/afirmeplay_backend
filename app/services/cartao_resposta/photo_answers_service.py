@@ -556,9 +556,15 @@ class PhotoAnswersService:
     ) -> Dict[str, Optional[str]]:
         from app.models.answerSheetResult import AnswerSheetResult
 
-        row = AnswerSheetResult.query.filter_by(
-            gabarito_id=gabarito_id, student_id=student_id
-        ).first()
+        from app.services.application_cycle_service import (
+            find_answer_sheet_result,
+            resolve_answer_sheet_application,
+        )
+
+        sheet_app = resolve_answer_sheet_application(gabarito_id)
+        row = find_answer_sheet_result(
+            gabarito_id, student_id, getattr(sheet_app, "id", None)
+        )
         if not row or not row.detected_answers:
             return {}
         out: Dict[str, Optional[str]] = {}
@@ -685,7 +691,15 @@ class PhotoAnswersService:
 
     @classmethod
     def get_existing_answers(cls, test_id: str, student_id: str) -> Dict[str, Optional[str]]:
-        rows = StudentAnswer.query.filter_by(test_id=test_id, student_id=student_id).all()
+        from app.models.student import Student
+        from app.services.application_cycle_service import (
+            answers_query,
+            resolve_student_application,
+        )
+
+        student = Student.query.get(student_id)
+        cycle, _ct, _ol = resolve_student_application(student, test_id) if student else (None, None, None)
+        rows = answers_query(student_id, test_id, getattr(cycle, "id", None)).all()
         if not rows:
             return {}
 

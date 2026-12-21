@@ -256,12 +256,30 @@ def resolve_adap_valid_results(
         try:
             from app.models.evaluationResult import EvaluationResult
 
-            rows = (
-                EvaluationResult.query.filter(
-                    EvaluationResult.test_id.in_(paired_ids),
-                    EvaluationResult.student_id.in_(student_ids),
-                ).all()
+            from app.services.application_cycle_service import (
+                apply_cycle_filter,
+                paired_adap_application_id,
+                resolve_report_application_ids,
             )
+
+            regular_apps = resolve_report_application_ids([regular_test_id]) or []
+            paired_app_ids = []
+            for regular_app_id in regular_apps:
+                for adap_test_id in paired_ids:
+                    adap_app_id = paired_adap_application_id(regular_app_id, adap_test_id)
+                    if adap_app_id:
+                        paired_app_ids.append(adap_app_id)
+            q = EvaluationResult.query.filter(
+                EvaluationResult.test_id.in_(paired_ids),
+                EvaluationResult.student_id.in_(student_ids),
+            )
+            rows = apply_cycle_filter(
+                q,
+                EvaluationResult.application_id,
+                paired_app_ids if regular_apps else None,
+                test_column=EvaluationResult.test_id,
+                test_ids=paired_ids,
+            ).all()
             for row in rows:
                 sid = str(row.student_id)
                 if sid in adap_results_by_student:
@@ -320,10 +338,30 @@ def ids_regulares_com_prova_adap(
             return set()
         from app.models.evaluationResult import EvaluationResult
 
+        from app.services.application_cycle_service import (
+            apply_cycle_filter,
+            paired_adap_application_id,
+            resolve_report_application_ids,
+        )
+
+        regular_apps = resolve_report_application_ids([regular_test_id]) or []
+        paired_app_ids = []
+        for regular_app_id in regular_apps:
+            for adap_test_id in paired_ids:
+                adap_app_id = paired_adap_application_id(regular_app_id, adap_test_id)
+                if adap_app_id:
+                    paired_app_ids.append(adap_app_id)
+        q = EvaluationResult.query.filter(
+            EvaluationResult.test_id.in_(paired_ids),
+            EvaluationResult.student_id.in_(ids),
+        )
         rows = (
-            EvaluationResult.query.filter(
-                EvaluationResult.test_id.in_(paired_ids),
-                EvaluationResult.student_id.in_(ids),
+            apply_cycle_filter(
+                q,
+                EvaluationResult.application_id,
+                paired_app_ids if regular_apps else None,
+                test_column=EvaluationResult.test_id,
+                test_ids=paired_ids,
             )
             .with_entities(EvaluationResult.student_id)
             .distinct()

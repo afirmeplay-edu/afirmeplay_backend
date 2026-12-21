@@ -130,6 +130,9 @@ def query_answer_sheet_results_for_class_group(
     Legado sem snapshot fica fora da agregação (bucket explícito).
     """
     q = AnswerSheetResult.query.filter(AnswerSheetResult.gabarito_id == str(gabarito_id))
+    from app.services.application_cycle_service import scope_answer_sheet_query
+
+    q = scope_answer_sheet_query(q, AnswerSheetResult, str(gabarito_id))
     if class_ids:
         q = q.filter(AnswerSheetResult.class_id_snapshot.in_(class_ids))
     else:
@@ -139,11 +142,14 @@ def query_answer_sheet_results_for_class_group(
 
 def query_legacy_answer_sheet_results_without_snapshot(gabarito_id: str):
     """Bucket explícito: cartões sem snapshot (fora de agregação por turma)."""
-    return AnswerSheetResult.query.filter(
+    q = AnswerSheetResult.query.filter(
         AnswerSheetResult.gabarito_id == str(gabarito_id),
         AnswerSheetResult.school_id_snapshot.is_(None),
         AnswerSheetResult.class_id_snapshot.is_(None),
     )
+    from app.services.application_cycle_service import scope_answer_sheet_query
+
+    return scope_answer_sheet_query(q, AnswerSheetResult, str(gabarito_id))
 
 
 def backfill_answer_sheet_result_snapshots_from_current_placement() -> int:

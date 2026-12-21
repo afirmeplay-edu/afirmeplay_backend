@@ -53,11 +53,25 @@ class ReportAggregateService:
     def get(cls, test_id: str, scope_type: str = "overall", scope_id: Optional[str] = None) -> Optional[ReportAggregate]:
         """Busca ReportAggregate do banco"""
         scope_type, scope_id = cls._normalize_scope(scope_type, scope_id)
-        return ReportAggregate.query.filter_by(
+        query = ReportAggregate.query.filter_by(
             test_id=test_id,
             scope_type=scope_type,
             scope_id=scope_id,
-        ).first()
+        )
+        from app.services.application_cycle_service import (
+            CycleResolutionError,
+            resolve_report_application_ids,
+        )
+
+        try:
+            application_ids = resolve_report_application_ids([test_id])
+        except CycleResolutionError:
+            raise
+        except Exception:
+            application_ids = None
+        if application_ids:
+            query = query.filter(ReportAggregate.application_id.in_(application_ids))
+        return query.first()
 
     @classmethod
     def get_payload(
@@ -148,8 +162,23 @@ class ReportAggregateService:
 
         aggregate = cls.get(test_id, scope_type, scope_id)
         if not aggregate:
+            application_id = None
+            from app.services.application_cycle_service import (
+                CycleResolutionError,
+                resolve_report_application_ids,
+            )
+
+            try:
+                application_ids = resolve_report_application_ids([test_id])
+                if application_ids:
+                    application_id = application_ids[0]
+            except CycleResolutionError:
+                raise
+            except Exception:
+                application_id = None
             aggregate = ReportAggregate(
                 test_id=test_id,
+                application_id=application_id,
                 scope_type=scope_type,
                 scope_id=scope_id,
             )
@@ -223,7 +252,21 @@ class ReportAggregateService:
     @classmethod
     def mark_all_dirty_for_test(cls, test_id: str, commit: bool = True) -> None:
         """Marca todos os escopos de uma avaliação como dirty"""
-        aggregates = ReportAggregate.query.filter_by(test_id=test_id).all()
+        query = ReportAggregate.query.filter_by(test_id=test_id)
+        from app.services.application_cycle_service import (
+            CycleResolutionError,
+            resolve_report_application_ids,
+        )
+
+        try:
+            application_ids = resolve_report_application_ids([test_id])
+        except CycleResolutionError:
+            raise
+        except Exception:
+            application_ids = None
+        if application_ids:
+            query = query.filter(ReportAggregate.application_id.in_(application_ids))
+        aggregates = query.all()
         if not aggregates:
             return
         for aggregate in aggregates:

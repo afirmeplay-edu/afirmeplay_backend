@@ -22,6 +22,12 @@ class AnswerSheetResult(db.Model):
     
     # Vinculação com gabarito e aluno
     gabarito_id = db.Column(db.String, db.ForeignKey('tenant.answer_sheet_gabaritos.id'), nullable=False)
+    application_id = db.Column(
+        db.String,
+        db.ForeignKey('tenant.answer_sheet_applications.id'),
+        nullable=True,
+        index=True,
+    )
     student_id = db.Column(db.String, db.ForeignKey('tenant.student.id'), nullable=False)
     
     # Respostas detectadas do aluno: {1: "A", 2: "B", 3: null, ...}
@@ -63,6 +69,7 @@ class AnswerSheetResult(db.Model):
         return {
             'id': self.id,
             'gabarito_id': self.gabarito_id,
+            'application_id': self.application_id,
             'student_id': self.student_id,
             'detected_answers': self.detected_answers,
             'correct_answers': self.correct_answers,

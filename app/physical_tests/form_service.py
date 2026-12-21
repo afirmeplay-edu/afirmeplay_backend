@@ -63,8 +63,34 @@ class PhysicalTestFormService:
                     'generated_forms': 0
                 }
             
-            # Verificar se já existem formulários gerados para esta prova
-            existing_forms = PhysicalTestForm.query.filter_by(test_id=test_id, form_type='institutional').all()
+            from app.services.application_cycle_service import (
+                get_or_create_test_application,
+                resolve_apply_year,
+                resolve_report_application_ids,
+            )
+
+            try:
+                from flask import has_request_context, request
+
+                payload = {}
+                if has_request_context():
+                    payload = request.get_json(silent=True) or {}
+                    if request.args.get("year") or request.args.get("ano"):
+                        payload = {
+                            **payload,
+                            "year": request.args.get("year") or request.args.get("ano"),
+                        }
+                cycle_year = resolve_apply_year(payload)
+            except Exception:
+                cycle_year = resolve_apply_year({})
+            cycle, _ = get_or_create_test_application(str(test_id), cycle_year)
+
+            # already_generated considera o ciclo, não só o instrumento
+            existing_forms = PhysicalTestForm.query.filter_by(
+                test_id=test_id,
+                application_id=cycle.id,
+                form_type='institutional',
+            ).all()
             if existing_forms:
                 # Buscar informações dos alunos que já têm formulários
                 students_with_forms = []
@@ -88,7 +114,9 @@ class PhysicalTestFormService:
                 }
             
             # Verificar se a prova foi aplicada (class_test existe)
-            class_tests = ClassTest.query.filter_by(test_id=test_id).all()
+            class_tests = ClassTest.query.filter_by(
+                test_id=test_id, application_id=cycle.id
+            ).all()
             if not class_tests:
                 return {
                     'success': False,
@@ -238,8 +266,17 @@ class PhysicalTestFormService:
 
             students_data = [self._format_student_data(s) for s in students]
             
-            # Buscar ClassTest associado à prova
-            class_tests = ClassTest.query.filter_by(test_id=test_id).all()
+            from app.services.application_cycle_service import (
+                get_or_create_test_application,
+                resolve_apply_year,
+            )
+
+            cycle, _ = get_or_create_test_application(
+                str(test_id), resolve_apply_year({})
+            )
+            class_tests = ClassTest.query.filter_by(
+                test_id=test_id, application_id=cycle.id
+            ).all()
             class_test_id = class_tests[0].id if class_tests else "temp-class-test-id"
             
             # Gerar PDFs institucionais: fluxo atual = Arch4 + PDF Overlay (WeasyPrint 2×, overlay por aluno)
@@ -515,13 +552,21 @@ class PhysicalTestFormService:
             if not generated_files:
                 return []
             
-            # Buscar ClassTest associado à prova
-            class_test = ClassTest.query.filter_by(test_id=test_id).first()
-            
-            if not class_test:
-                class_test_id = "temp-class-test-id"
-            else:
-                class_test_id = class_test.id
+            from app.services.application_cycle_service import (
+                find_class_test,
+                get_or_create_test_application,
+                resolve_apply_year,
+            )
+
+            cycle, _ = get_or_create_test_application(
+                str(test_id), resolve_apply_year({})
+            )
+            cycle_class_tests = ClassTest.query.filter_by(
+                test_id=test_id, application_id=cycle.id
+            ).all()
+            class_test_id = (
+                cycle_class_tests[0].id if cycle_class_tests else "temp-class-test-id"
+            )
             
             # Processamento incremental: salvar aluno por aluno
             total_files = len(generated_files)
@@ -529,10 +574,11 @@ class PhysicalTestFormService:
                 student_id = file_info['student_id']
                 
                 try:
-                    # Verificar se já existe formulário para este aluno e esta prova
+                    # Verificar se já existe formulário para este aluno neste ciclo
                     existing_form = PhysicalTestForm.query.filter_by(
                         test_id=test_id,
                         student_id=student_id,
+                        application_id=cycle.id,
                         form_type='institutional'
                     ).first()
                     
@@ -558,7 +604,7 @@ class PhysicalTestFormService:
                             minio = MinIOService()
                             # Upload do PDF individual para MinIO
                             student_name_safe = file_info['student_name'].replace(' ', '_').replace('/', '_')
-                            object_name = f"{test_id}/forms/{student_id}_{student_name_safe}.pdf"
+                            object_name = f"{test_id}/{cycle.id}/forms/{student_id}_{student_name_safe}.pdf"
                             
                             upload_result = minio.upload_from_path(
                                 bucket_name=minio.BUCKETS['PHYSICAL_TESTS'],
@@ -582,7 +628,7 @@ class PhysicalTestFormService:
                             
                             minio = MinIOService()
                             student_name_safe = file_info['student_name'].replace(' ', '_').replace('/', '_')
-                            object_name = f"{test_id}/forms/{student_id}_{student_name_safe}.pdf"
+                            object_name = f"{test_id}/{cycle.id}/forms/{student_id}_{student_name_safe}.pdf"
                             
                             upload_result = minio.upload_file(
                                 bucket_name=minio.BUCKETS['PHYSICAL_TESTS'],
@@ -605,10 +651,22 @@ class PhysicalTestFormService:
                     
                     # Criar registro do formulário físico
                     # ✅ MODIFICADO: NÃO salvar form_pdf_data (apenas URL do MinIO)
+                    student_obj = Student.query.get(student_id)
+                    student_class_test = None
+                    if student_obj and student_obj.class_id:
+                        student_class_test = find_class_test(
+                            student_obj.class_id, str(test_id), cycle.id
+                        )
+                    form_class_test_id = (
+                        student_class_test.id
+                        if student_class_test
+                        else class_test_id
+                    )
                     physical_form = PhysicalTestForm(
                         test_id=test_id,
+                        application_id=cycle.id,
                         student_id=student_id,
-                        class_test_id=class_test_id,
+                        class_test_id=form_class_test_id,
                         form_pdf_data=None,  # ✅ NÃO salvar bytes no banco
                         form_pdf_url=minio_url or pdf_path,  # ✅ Salvar apenas URL
                         qr_code_data=file_info.get('qr_code_data', file_info['student_id']),
@@ -699,7 +757,13 @@ class PhysicalTestFormService:
     def get_physical_forms_by_test(self, test_id: str) -> List[Dict]:
         """Busca todos os formulários físicos de uma prova"""
         try:
-            forms = PhysicalTestForm.query.filter_by(test_id=test_id).all()
+            from app.services.application_cycle_service import cycle_filter_from_request
+
+            forms = cycle_filter_from_request(
+                PhysicalTestForm.query.filter_by(test_id=test_id),
+                PhysicalTestForm,
+                [str(test_id)],
+            ).all()
             return [form.to_dict() for form in forms]
         except Exception as e:
             try:
@@ -718,9 +782,15 @@ class PhysicalTestFormService:
     def get_physical_form_by_student(self, test_id: str, student_id: str) -> Optional[Dict]:
         """Busca formulário físico de um aluno específico"""
         try:
-            form = PhysicalTestForm.query.filter_by(
-                test_id=test_id, 
-                student_id=student_id
+            from app.services.application_cycle_service import cycle_filter_from_request
+
+            form = cycle_filter_from_request(
+                PhysicalTestForm.query.filter_by(
+                    test_id=test_id,
+                    student_id=student_id,
+                ),
+                PhysicalTestForm,
+                [str(test_id)],
             ).first()
             return form.to_dict() if form else None
         except Exception as e:

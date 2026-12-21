@@ -34,6 +34,11 @@ from app.services.evaluation_result_service import EvaluationResultService
 from app.services.student_ranking_service import StudentRankingService
 from app.report_analysis.services import ReportAggregateService
 from app.models.test import Test
+from app.services.application_cycle_service import (
+    cycle_filter_from_request,
+    report_class_tests,
+    report_class_tests_for_ids,
+)
 from app.models.student import Student
 from app.models.studentAnswer import StudentAnswer
 from app.models.testSession import TestSession
@@ -2308,7 +2313,7 @@ def _calculate_evaluation_stats_frontend(test_id: str) -> Dict[str, Any]:
     
     # Buscar TODOS os alunos das turmas onde a avaliação foi aplicada
     # ✅ CORRIGIDO: ClassTest.test_id é VARCHAR, converter test_id para string
-    class_tests = ClassTest.query.filter_by(test_id=str(test_id)).all()
+    class_tests = report_class_tests(test_id)
     class_ids = [ct.class_id for ct in class_tests]
     
     if not class_ids:
@@ -2324,9 +2329,13 @@ def _calculate_evaluation_stats_frontend(test_id: str) -> Dict[str, Any]:
         return _empty_stats()
 
     scope_student_ids = [s.id for s in all_students]
-    evaluation_results = EvaluationResult.query.filter(
-        EvaluationResult.test_id == str(test_id),
-        EvaluationResult.student_id.in_(scope_student_ids),
+    evaluation_results = cycle_filter_from_request(
+        EvaluationResult.query.filter(
+            EvaluationResult.test_id == str(test_id),
+            EvaluationResult.student_id.in_(scope_student_ids),
+        ),
+        EvaluationResult,
+        [str(test_id)],
     ).all()
     results_by_student = {r.student_id: r for r in evaluation_results}
     
@@ -2390,9 +2399,13 @@ def _calculate_evaluation_stats_by_class(test_id: str, class_id: str) -> Dict[st
         return _empty_stats()
 
     scope_student_ids = [s.id for s in all_students]
-    evaluation_results = EvaluationResult.query.filter(
-        EvaluationResult.test_id == str(test_id),
-        EvaluationResult.student_id.in_(scope_student_ids),
+    evaluation_results = cycle_filter_from_request(
+        EvaluationResult.query.filter(
+            EvaluationResult.test_id == str(test_id),
+            EvaluationResult.student_id.in_(scope_student_ids),
+        ),
+        EvaluationResult,
+        [str(test_id)],
     ).all()
     results_by_student = {r.student_id: r for r in evaluation_results}
     
@@ -2504,9 +2517,13 @@ def _calcular_estatisticas_municipio(class_tests: list, scope_info) -> Dict[str,
         scope_student_ids = [a.id for a in todos_alunos]
         
         # Buscar todos os resultados das avaliações
-        todos_resultados = EvaluationResult.query.filter(
-            EvaluationResult.test_id.in_(test_ids),
-            EvaluationResult.student_id.in_(scope_student_ids),
+        todos_resultados = cycle_filter_from_request(
+            EvaluationResult.query.filter(
+                EvaluationResult.test_id.in_(test_ids),
+                EvaluationResult.student_id.in_(scope_student_ids),
+            ),
+            EvaluationResult,
+            [str(item) for item in test_ids],
         ).all()
         alunos_participantes = len({r.student_id for r in todos_resultados})
         
@@ -2662,13 +2679,11 @@ def _determinar_escopo_busca(estado, municipio, escola, serie, turma, avaliacao,
             # ✅ CORRIGIDO: ClassTest.test_id é VARCHAR, converter avaliacao para string
             avaliacao_ids_escopo = parse_avaliacao_ids(avaliacao)
             if len(avaliacao_ids_escopo) > 1:
-                class_tests_avaliacao = ClassTest.query.filter(
-                    ClassTest.test_id.in_(avaliacao_ids_escopo)
-                ).all()
+                class_tests_avaliacao = report_class_tests_for_ids(avaliacao_ids_escopo)
             else:
-                class_tests_avaliacao = ClassTest.query.filter_by(
-                    test_id=str(avaliacao_ids_escopo[0] if avaliacao_ids_escopo else avaliacao)
-                ).all()
+                class_tests_avaliacao = report_class_tests(
+                    avaliacao_ids_escopo[0] if avaliacao_ids_escopo else avaliacao
+                )
             
             if class_tests_avaliacao:
                 # Extrair os class_ids únicos
@@ -3276,9 +3291,13 @@ def _calcular_estatisticas_gerais(class_tests: list, scope_info, nivel_granulari
         scope_student_ids = [a.id for a in todos_alunos]
         
         # Buscar todos os resultados das avaliações
-        todos_resultados = EvaluationResult.query.filter(
-            EvaluationResult.test_id.in_(test_ids),
-            EvaluationResult.student_id.in_(scope_student_ids),
+        todos_resultados = cycle_filter_from_request(
+            EvaluationResult.query.filter(
+                EvaluationResult.test_id.in_(test_ids),
+                EvaluationResult.student_id.in_(scope_student_ids),
+            ),
+            EvaluationResult,
+            [str(item) for item in test_ids],
         ).all()
         alunos_participantes = len({r.student_id for r in todos_resultados})
         
@@ -3685,7 +3704,7 @@ def listar_alunos():
 
         # Buscar as turmas onde a avaliação foi aplicada
         # ✅ CORRIGIDO: ClassTest.test_id é VARCHAR, converter avaliacao_id para string
-        class_tests = ClassTest.query.filter_by(test_id=str(avaliacao_id)).all()
+        class_tests = report_class_tests(avaliacao_id)
         class_ids = [ct.class_id for ct in class_tests]
         
         if not class_ids:
@@ -3756,7 +3775,11 @@ def listar_alunos():
         from app.models.evaluationResult import EvaluationResult
         from app.models.testQuestion import TestQuestion
 
-        evaluation_results = EvaluationResult.query.filter_by(test_id=avaliacao_id).with_entities(
+        evaluation_results = cycle_filter_from_request(
+            EvaluationResult.query.filter_by(test_id=avaliacao_id),
+            EvaluationResult,
+            [str(avaliacao_id)],
+        ).with_entities(
             EvaluationResult.student_id,
             EvaluationResult.correct_answers,
             EvaluationResult.proficiency,
@@ -3777,10 +3800,13 @@ def listar_alunos():
         test_id_str = str(avaliacao_id)
         sid_list = [s.id for s in all_students]
         answered_rows = (
-            db.session.query(StudentAnswer.student_id, func.count(StudentAnswer.id))
-            .filter(
-                StudentAnswer.test_id == test_id_str,
-                StudentAnswer.student_id.in_(sid_list),
+            cycle_filter_from_request(
+                db.session.query(StudentAnswer.student_id, func.count(StudentAnswer.id)).filter(
+                    StudentAnswer.test_id == test_id_str,
+                    StudentAnswer.student_id.in_(sid_list),
+                ),
+                StudentAnswer,
+                [test_id_str],
             )
             .group_by(StudentAnswer.student_id)
             .all()
@@ -3995,7 +4021,11 @@ def relatorio_detalhado(evaluation_id: str):
         }
 
         # Uma única query para todas as respostas (questões + alunos)
-        all_answers_full = StudentAnswer.query.filter_by(test_id=evaluation_id).all()
+        all_answers_full = cycle_filter_from_request(
+            StudentAnswer.query.filter_by(test_id=evaluation_id),
+            StudentAnswer,
+            [str(evaluation_id)],
+        ).all()
         answers_by_question = defaultdict(list)
         answers_by_student = defaultdict(list)
         for a in all_answers_full:
@@ -4030,7 +4060,7 @@ def relatorio_detalhado(evaluation_id: str):
 
         from app.models.evaluationResult import EvaluationResult
 
-        class_tests = ClassTest.query.filter_by(test_id=str(evaluation_id)).all()
+        class_tests = report_class_tests(evaluation_id)
         class_ids = [ct.class_id for ct in class_tests]
 
         if not class_ids:
@@ -4052,7 +4082,11 @@ def relatorio_detalhado(evaluation_id: str):
                 joinedload(Student.class_).joinedload(Class.grade)
             ).filter(Student.class_id.in_(class_ids)).all()
 
-        evaluation_results = EvaluationResult.query.filter_by(test_id=evaluation_id).with_entities(
+        evaluation_results = cycle_filter_from_request(
+            EvaluationResult.query.filter_by(test_id=evaluation_id),
+            EvaluationResult,
+            [str(evaluation_id)],
+        ).with_entities(
             EvaluationResult.student_id,
             EvaluationResult.correct_answers,
             EvaluationResult.proficiency,
@@ -4191,7 +4225,11 @@ def debug_evaluation(evaluation_id):
             return jsonify({"error": "Avaliação não encontrada"}), 404
         
         # Buscar resultados
-        results = EvaluationResult.query.filter_by(test_id=evaluation_id).all()
+        results = cycle_filter_from_request(
+            EvaluationResult.query.filter_by(test_id=evaluation_id),
+            EvaluationResult,
+            [str(evaluation_id)],
+        ).all()
         
         results_data = []
         for result in results:
@@ -4349,10 +4387,10 @@ def rebuild_report_cache(test_id: str):
                         logging.warning(f"Professor {scope_id} não vinculado a nenhuma turma")
                         return
                     
-                    class_tests = ClassTest.query.filter(
-                        ClassTest.test_id == test_id,
-                        ClassTest.class_id.in_(teacher_class_ids)
-                    ).all()
+                    class_tests = [
+                        ct for ct in report_class_tests(test_id)
+                        if ct.class_id in teacher_class_ids
+                    ]
                     
                     if not class_tests:
                         logging.warning(f"Avaliação {test_id} não aplicada em turmas do professor {scope_id}")
@@ -4429,7 +4467,7 @@ def rebuild_report_cache(test_id: str):
 
         # 2. Identificar escolas e municípios ligados à avaliação
         # ✅ CORRIGIDO: ClassTest.test_id é VARCHAR, converter test_id para string
-        class_tests = ClassTest.query.filter_by(test_id=str(test_id)).all()
+        class_tests = report_class_tests(test_id)
         school_ids = set()
         city_ids = set()
         teacher_ids = set()
@@ -4541,7 +4579,7 @@ def _rebuild_all_tests_cache():
                 
                 # 2. Buscar escolas, municípios e professores
                 # ✅ CORRIGIDO: ClassTest.test_id é VARCHAR, converter test_id para string
-                class_tests = ClassTest.query.filter_by(test_id=str(test_id)).all()
+                class_tests = report_class_tests(test_id)
                 school_ids = set()
                 city_ids = set()
                 teacher_ids = set()
@@ -4611,10 +4649,10 @@ def _rebuild_all_tests_cache():
                         if not teacher_class_ids:
                             continue
                         
-                        class_tests_teacher = ClassTest.query.filter(
-                            ClassTest.test_id == test_id,
-                            ClassTest.class_id.in_(teacher_class_ids)
-                        ).all()
+                        class_tests_teacher = [
+                            ct for ct in report_class_tests(test_id)
+                            if ct.class_id in teacher_class_ids
+                        ]
                         
                         if not class_tests_teacher:
                             continue
@@ -4690,7 +4728,7 @@ def finalizar_avaliacao(test_id):
         
         # Buscar ClassTest para esta avaliação
         # ✅ CORRIGIDO: ClassTest.test_id é VARCHAR, converter test_id para string
-        class_tests = ClassTest.query.filter_by(test_id=str(test_id)).all()
+        class_tests = report_class_tests(test_id)
         
         if not class_tests:
             return jsonify({"error": "Avaliação não foi aplicada em nenhuma turma"}), 404
@@ -5065,12 +5103,20 @@ def calculate_test_scores(test_id):
         student_ids_filter = data.get('student_ids')
         
         if student_ids_filter:
-            student_answers = StudentAnswer.query.filter(
-                StudentAnswer.test_id == test_id,
-                StudentAnswer.student_id.in_(student_ids_filter)
+            student_answers = cycle_filter_from_request(
+                StudentAnswer.query.filter(
+                    StudentAnswer.test_id == test_id,
+                    StudentAnswer.student_id.in_(student_ids_filter),
+                ),
+                StudentAnswer,
+                [str(test_id)],
             ).all()
         else:
-            student_answers = StudentAnswer.query.filter_by(test_id=test_id).all()
+            student_answers = cycle_filter_from_request(
+                StudentAnswer.query.filter_by(test_id=test_id),
+                StudentAnswer,
+                [str(test_id)],
+            ).all()
         
         if not student_answers:
             return jsonify({
@@ -5689,9 +5735,13 @@ def get_student_answers(test_id, student_id):
             actual_student_id = student_id
         
         # Buscar respostas do aluno
-        answers = StudentAnswer.query.filter_by(
-            test_id=test_id,
-            student_id=actual_student_id
+        answers = cycle_filter_from_request(
+            StudentAnswer.query.filter_by(
+                test_id=test_id,
+                student_id=actual_student_id,
+            ),
+            StudentAnswer,
+            [str(test_id)],
         ).all()
         
         if not answers:
@@ -5874,7 +5924,11 @@ def relatorio_detalhado_filtrado(evaluation_id: str):
         answers_by_question = defaultdict(list)
         answers_by_student = defaultdict(list)
         if need_answers:
-            all_answers_for_test = StudentAnswer.query.filter_by(test_id=evaluation_id).all()
+            all_answers_for_test = cycle_filter_from_request(
+                StudentAnswer.query.filter_by(test_id=evaluation_id),
+                StudentAnswer,
+                [str(evaluation_id)],
+            ).all()
             for a in all_answers_for_test:
                 answers_by_question[a.question_id].append(a.answer)
                 answers_by_student[a.student_id].append(a)
@@ -5922,7 +5976,7 @@ def relatorio_detalhado_filtrado(evaluation_id: str):
         from app.models.evaluationResult import EvaluationResult
         
         # ✅ CORRIGIDO: ClassTest.test_id é VARCHAR, converter evaluation_id para string
-        class_tests = ClassTest.query.filter_by(test_id=str(evaluation_id)).all()
+        class_tests = report_class_tests(evaluation_id)
         class_ids = [ct.class_id for ct in class_tests]
         
         if not class_ids:
@@ -5982,7 +6036,11 @@ def relatorio_detalhado_filtrado(evaluation_id: str):
             ]
 
         # Buscar apenas colunas necessárias (menos memória e I/O)
-        evaluation_results_rows = EvaluationResult.query.filter_by(test_id=evaluation_id).with_entities(
+        evaluation_results_rows = cycle_filter_from_request(
+            EvaluationResult.query.filter_by(test_id=evaluation_id),
+            EvaluationResult,
+            [str(evaluation_id)],
+        ).with_entities(
             EvaluationResult.student_id,
             EvaluationResult.correct_answers,
             EvaluationResult.proficiency,
@@ -6186,6 +6244,7 @@ def _obter_series_com_aplicacoes_municipio(
     query_series = _apply_class_test_application_period(
         query_series, periodo_bounds, apenas_busca_avaliacao=True
     )
+    query_series = _apply_test_application_year(query_series)
 
     escola_param_norm = _norm_filtro_modal(escola_param)
     if escola_param_norm:
@@ -6306,6 +6365,7 @@ def _obter_avaliacoes_por_municipio(
         test_query = _apply_class_test_application_period(
             test_query, periodo_bounds, apenas_busca_avaliacao=True
         )
+        test_query = _apply_test_application_year(test_query)
         if serie_param:
             test_query = test_query.join(Grade, Class.grade_id == Grade.id)
             test_query = test_query.filter(cast(Grade.id, String) == serie_param)
@@ -6328,6 +6388,7 @@ def _obter_avaliacoes_por_municipio(
         query_avaliacoes = _apply_class_test_application_period(
             query_avaliacoes, periodo_bounds, apenas_busca_avaliacao=True
         )
+        query_avaliacoes = _apply_test_application_year(query_avaliacoes)
         if serie_param:
             query_avaliacoes = query_avaliacoes.join(Grade, Class.grade_id == Grade.id)
             query_avaliacoes = query_avaliacoes.filter(cast(Grade.id, String) == serie_param)
@@ -6379,6 +6440,7 @@ def _obter_escolas_por_avaliacao(
                            .filter(City.id == city.id)
     query_escolas = apply_test_id_filter(query_escolas, Test.id, avaliacao_id)
     query_escolas = _apply_class_test_application_period(query_escolas, periodo_bounds)
+    query_escolas = _apply_test_application_year(query_escolas)
 
     # Aplicar filtros baseados no papel do usuário
     if permissao['scope'] == 'escola':
@@ -6452,6 +6514,7 @@ def _obter_series_por_escola(
                          .filter(City.id == city.id)
     query_series = apply_test_id_filter(query_series, Test.id, avaliacao_id)
     query_series = _apply_class_test_application_period(query_series, periodo_bounds)
+    query_series = _apply_test_application_year(query_series)
 
     series = query_series.distinct().all()
     return [{"id": str(s[0]), "nome": s[1]} for s in series]
@@ -6501,6 +6564,7 @@ def _obter_turmas_por_serie(
                          .filter(City.id == city.id)
     query_turmas = apply_test_id_filter(query_turmas, Test.id, avaliacao_id)
     query_turmas = _apply_class_test_application_period(query_turmas, periodo_bounds)
+    query_turmas = _apply_test_application_year(query_turmas)
 
     # Aplicar filtros específicos para professores
     if permissao['scope'] == 'escola' and user['role'] == 'professor':
@@ -6562,6 +6626,7 @@ def _obter_series_por_avaliacao_municipio(
     )
     query_series = apply_test_id_filter(query_series, Test.id, avaliacao_id)
     query_series = _apply_class_test_application_period(query_series, periodo_bounds)
+    query_series = _apply_test_application_year(query_series)
 
     if permissao["scope"] == "escola" and user.get("role") in ["diretor", "coordenador"]:
         from app.models.manager import Manager
@@ -6622,6 +6687,7 @@ def _obter_turmas_por_serie_municipio(
     )
     query_turmas = apply_test_id_filter(query_turmas, Test.id, avaliacao_id)
     query_turmas = _apply_class_test_application_period(query_turmas, periodo_bounds)
+    query_turmas = _apply_test_application_year(query_turmas)
 
     if permissao["scope"] == "escola" and user.get("role") in ["diretor", "coordenador"]:
         from app.models.manager import Manager
@@ -6684,6 +6750,7 @@ def _obter_escolas_por_municipio_evolucao(municipio_id: str, user: dict, permiss
         .filter(City.id == city.id)
     )
     base_test_query = filter_tests_by_user(base_test_query, user, "all", require_school=False)
+    base_test_query = _apply_test_application_year(base_test_query)
     allowed_test_ids = [r[0] for r in base_test_query.distinct().all()]
 
     if not allowed_test_ids:
@@ -6696,9 +6763,9 @@ def _obter_escolas_por_municipio_evolucao(municipio_id: str, user: dict, permiss
         .join(ClassTest, Class.id == ClassTest.class_id)
         .filter(School.city_id == city.id)
         .filter(ClassTest.test_id.in_(allowed_test_ids))
-        .distinct()
-        .all()
     )
+    school_query = _apply_test_application_year(school_rows)
+    school_rows = school_query.distinct().all()
 
     if permissao["scope"] == "escola":
         if user.get("role") in ["diretor", "coordenador"]:
@@ -6753,6 +6820,7 @@ def _obter_series_por_escola_evolucao(municipio_id: str, escola_id: str, user: d
         .filter(City.id == city.id)
         .filter(School.id == escola_id_str)
     )
+    query_series = _apply_test_application_year(query_series)
     if permissao["scope"] == "escola" and user.get("role") == "professor":
         from app.models.teacher import Teacher
         from app.models.teacherClass import TeacherClass
@@ -6793,6 +6861,7 @@ def _obter_turmas_por_serie_evolucao(municipio_id: str, escola_id: str, serie_id
         .filter(School.id == escola_id_str)
         .filter(cast(Grade.id, String) == serie_id_str)
     )
+    query_turmas = _apply_test_application_year(query_turmas)
     if permissao["scope"] == "escola" and user.get("role") == "professor":
         from app.models.teacher import Teacher
         from app.models.teacherClass import TeacherClass
@@ -6880,6 +6949,13 @@ def _validar_periodo_query_digital(periodo_raw) -> Optional[str]:
     valor = str(periodo_raw).strip()
     _parse_periodo_bounds(valor)
     return valor
+
+
+def _apply_test_application_year(query):
+    """Restringe a listagem ao ano letivo do ciclo, sem usar Test.created_at."""
+    from app.services.application_cycle_service import apply_class_test_year_filter
+
+    return apply_class_test_year_filter(query)
 
 
 def _apply_class_test_application_period(
@@ -6989,14 +7065,19 @@ def _obter_avaliacoes_evolucao(
 
     # Query base: apenas ClassTests que batem com TODOS os filtros (incluindo série)
     # Inclui Test.created_at como fallback quando application não estiver disponível.
+    from app.models.testApplication import TestApplication
+
     query = (
         Test.query.with_entities(
             Test.id,
             Test.title,
             func.min(ClassTest.application).label("data_aplicacao"),
             Test.created_at,
+            TestApplication.id,
+            TestApplication.year,
         )
         .join(ClassTest, Test.id == ClassTest.test_id)
+        .outerjoin(TestApplication, TestApplication.id == ClassTest.application_id)
         .join(Class, ClassTest.class_id == Class.id)
         .join(School, School.id == cast(Class.school_id, String))
         .join(City, School.city_id == City.id)
@@ -7027,17 +7108,26 @@ def _obter_avaliacoes_evolucao(
         query = query.filter(Test.title.ilike(f"%{nome.strip()}%"))
 
     query = filter_tests_by_user(query, user, escola_param, require_school=False)
-    query = query.group_by(Test.id, Test.title, Test.created_at)
+    query = _apply_test_application_year(query)
+    query = query.group_by(
+        Test.id, Test.title, Test.created_at, TestApplication.id, TestApplication.year
+    )
 
     rows = query.all()
     base = []
     for row in rows:
         test_id, title, data_app, created_at = row[0], row[1], row[2], row[3]
+        application_id = row[4]
+        year = row[5]
         data_exibir = _formatar_data_para_evolucao(data_app)
         if data_exibir is None and created_at is not None:
             data_exibir = _formatar_data_para_evolucao(created_at)
+        point_id = str(application_id) if application_id else str(test_id)
         base.append({
-            "id": str(test_id),
+            "id": point_id,
+            "test_id": str(test_id),
+            "application_id": str(application_id) if application_id else None,
+            "year": year,
             "titulo": title or "",
             "data": data_exibir,
         })
@@ -7066,11 +7156,11 @@ def _enriquecer_avaliacoes_evolucao(
     formatted = {
         item["id"]: item
         for item in _format_avaliacoes_opcoes_filtro(
-            [(item["id"], item["titulo"], "") for item in avaliacoes]
+            [(item.get("test_id") or item["id"], item["titulo"], "") for item in avaliacoes]
         )
     }
     turmas_por_teste, serie_por_teste = _turmas_escopo_evolucao(
-        [item["id"] for item in avaliacoes],
+        [item.get("test_id") or item["id"] for item in avaliacoes],
         city_id,
         escola_param,
         serie_param,
@@ -7080,9 +7170,10 @@ def _enriquecer_avaliacoes_evolucao(
 
     enriched = []
     for item in avaliacoes:
-        meta = formatted.get(item["id"], {})
-        turmas = turmas_por_teste.get(item["id"], [])
-        serie = serie_por_teste.get(item["id"]) or {}
+        instrument_id = item.get("test_id") or item["id"]
+        meta = formatted.get(instrument_id, {})
+        turmas = turmas_por_teste.get(instrument_id, [])
+        serie = serie_por_teste.get(instrument_id) or {}
         grade_id = meta.get("grade_id") or serie.get("id")
         grade_nome = meta.get("grade_nome") or serie.get("nome") or ""
         disciplinas = meta.get("disciplinas") or []
@@ -7200,7 +7291,7 @@ def opcoes_filtros(evaluation_id: str):
         # Buscar níveis dos alunos
         niveis = []
         # ✅ CORRIGIDO: ClassTest.test_id é VARCHAR, converter evaluation_id para string
-        class_tests = ClassTest.query.filter_by(test_id=str(evaluation_id)).all()
+        class_tests = report_class_tests(evaluation_id)
         class_ids = [ct.class_id for ct in class_tests]
         
         if class_ids:
@@ -7273,12 +7364,16 @@ def _check_and_update_evaluation_status(test_id: str) -> Dict[str, Any]:
         
         # Buscar todas as aplicações da avaliação
         # ✅ CORRIGIDO: ClassTest.test_id é VARCHAR, converter test_id para string
-        class_tests = ClassTest.query.filter_by(test_id=str(test_id)).all()
+        class_tests = report_class_tests(test_id)
         if not class_tests:
             return {"error": "Avaliação não foi aplicada em nenhuma turma"}
         
         # Buscar todas as sessões da avaliação
-        sessions = TestSession.query.filter_by(test_id=test_id).all()
+        sessions = cycle_filter_from_request(
+            TestSession.query.filter_by(test_id=test_id),
+            TestSession,
+            [str(test_id)],
+        ).all()
         
         if not sessions:
             return {"message": "Nenhuma sessão encontrada para esta avaliação"}
@@ -7352,10 +7447,14 @@ def _get_evaluation_status_summary(test_id: str) -> Dict[str, Any]:
         
         # Buscar aplicações da avaliação
         # ✅ CORRIGIDO: ClassTest.test_id é VARCHAR, converter test_id para string
-        class_tests = ClassTest.query.filter_by(test_id=str(test_id)).all()
+        class_tests = report_class_tests(test_id)
         
         # Buscar sessões
-        sessions = TestSession.query.filter_by(test_id=test_id).all()
+        sessions = cycle_filter_from_request(
+            TestSession.query.filter_by(test_id=test_id),
+            TestSession,
+            [str(test_id)],
+        ).all()
         
         # Contar por status
         status_counts = {}
@@ -7631,7 +7730,7 @@ def obter_estatisticas_status():
         
         for test in tests:
             # ✅ CORRIGIDO: ClassTest.test_id é VARCHAR, converter test.id para string
-            class_tests = ClassTest.query.filter_by(test_id=str(test.id)).all()
+            class_tests = report_class_tests(test.id)
             if class_tests:
                 # Usar o status da primeira aplicação como representativo
                 status = class_tests[0].status
@@ -8047,7 +8146,7 @@ def niveis_proficiencia_avaliacao_online():
         total_itens = TestQuestion.query.filter_by(test_id=str(avaliacao)).count() if test else 0
 
         data_aplicacao = None
-        ct = ClassTest.query.filter_by(test_id=str(avaliacao)).first()
+        ct = (report_class_tests(avaliacao) or [None])[0]
         if ct and getattr(ct, "application", None):
             data_aplicacao = str(ct.application)
 
@@ -8957,6 +9056,10 @@ def obter_opcoes_filtros():
         return jsonify(response), 200
 
     except Exception as e:
+        from app.services.application_cycle_service import CycleResolutionError
+
+        if isinstance(e, CycleResolutionError):
+            raise
         logging.error(f"Erro ao obter opções de filtros: {str(e)}", exc_info=True)
         return jsonify({"error": "Erro ao obter opções de filtros", "details": str(e)}), 500
 
@@ -9637,10 +9740,7 @@ def _class_ids_aplicacao_escopo(escopo_calculo: dict) -> List[Any]:
     test_ids = escopo_test_ids(escopo_calculo)
     if not test_ids:
         return []
-    if len(test_ids) == 1:
-        class_tests = ClassTest.query.filter_by(test_id=test_ids[0]).all()
-    else:
-        class_tests = ClassTest.query.filter(ClassTest.test_id.in_(test_ids)).all()
+    class_tests = report_class_tests_for_ids(test_ids)
     class_ids = [ct.class_id for ct in class_tests if ct.class_id]
     restrict_school_ids = escopo_calculo.get("_restrict_school_ids")
     if restrict_school_ids is None:
@@ -9765,6 +9865,7 @@ def _buscar_alunos_por_escopo(escopo_calculo: dict) -> List[Student]:
                 class_test_q = ClassTest.query.filter(ClassTest.class_id == turma_uuid)
                 if test_ids:
                     class_test_q = apply_test_id_filter(class_test_q, ClassTest.test_id, test_ids)
+                    class_test_q = cycle_filter_from_request(class_test_q, ClassTest, test_ids)
                 class_test = class_test_q.first()
                 if not class_test:
                     # Turma não aplicou a avaliação, mas retornar alunos para dados zerados
@@ -11302,6 +11403,7 @@ def obter_opcoes_filtros_comparacao():
                                                         .join(EvaluationResult, Test.id == EvaluationResult.test_id)\
                                                         .filter(or_(*filters))\
                                                         .filter(City.id == city.id)
+                            query_avaliacoes = _apply_test_application_year(query_avaliacoes)
                         else:
                             # Se não é um professor válido, não mostrar nenhuma avaliação
                             query_avaliacoes = Test.query.with_entities(Test.id, Test.title)\
@@ -11325,6 +11427,7 @@ def obter_opcoes_filtros_comparacao():
                                                         .join(EvaluationResult, Test.id == EvaluationResult.test_id)\
                                                         .filter(Class.school_id == manager.school_id)\
                                                         .filter(City.id == city.id)
+                            query_avaliacoes = _apply_test_application_year(query_avaliacoes)
                 else:
                     # Para admin e tecadm, aplicar filtro por município
                     # NOVO: Filtrar apenas avaliações que TÊM RESULTADOS
@@ -11335,6 +11438,7 @@ def obter_opcoes_filtros_comparacao():
                                                 .join(City, School.city_id == City.id)\
                                                 .join(EvaluationResult, Test.id == EvaluationResult.test_id)\
                                                 .filter(City.id == city.id)
+                    query_avaliacoes = _apply_test_application_year(query_avaliacoes)
                 
                 # Executar a query e obter resultados
                 avaliacoes = query_avaliacoes.distinct().all()
@@ -11378,6 +11482,7 @@ def obter_opcoes_filtros_comparacao():
                                            .join(City, School.city_id == City.id)\
                                            .filter(Test.id.in_(avaliacoes_selecionadas))\
                                            .filter(City.id == city.id)
+                query_escolas = _apply_test_application_year(query_escolas)
                 
                 # Aplicar filtros baseados no papel do usuário
                 if permissao['scope'] == 'escola':

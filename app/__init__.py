@@ -624,6 +624,12 @@ def create_app():
         Handler global de exceções.
         Registra o erro com detalhes completos e envia alerta para Telegram.
         """
+        from app.services.application_cycle_service import CycleResolutionError
+
+        if isinstance(e, CycleResolutionError):
+            from flask import jsonify
+
+            return jsonify(e.payload), e.status
         print(f"=== DEBUG handle_exception: ERRO CAPTURADO PELO HANDLER GLOBAL ===")
         print(f"Erro: {str(e)}")
         print(f"Tipo do erro: {type(e).__name__}")

@@ -4,11 +4,18 @@ import uuid
 
 class ClassTest(db.Model):
     __tablename__ = 'class_test'
-    __table_args__ = {"schema": "tenant"}
+    __table_args__ = (
+        db.UniqueConstraint('class_id', 'application_id', name='uq_class_test_class_application'),
+        db.Index('idx_class_test_application_id', 'application_id'),
+        {"schema": "tenant"},
+    )
 
     id = db.Column(db.String, primary_key=True, default=lambda: str(uuid.uuid4()))
     class_id = db.Column(UUID(as_uuid=True), db.ForeignKey('tenant.class.id'))
     test_id = db.Column(db.String, db.ForeignKey('tenant.test.id'))
+    application_id = db.Column(
+        db.String, db.ForeignKey('tenant.test_applications.id'), nullable=True, index=True
+    )
     status = db.Column(db.String, default='agendada')
     application = db.Column(db.Text, nullable=False)
     expiration = db.Column(db.Text, nullable=False)

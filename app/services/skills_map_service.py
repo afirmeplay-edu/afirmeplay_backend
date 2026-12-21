@@ -1087,9 +1087,15 @@ def compute_student_critical_skills_answer_sheet(
                 skill_ids_for_norm.append(str(sid).strip())
     skills_db_map = _fetch_skills_batch({_norm_skill_key(s) for s in skill_ids_for_norm if s})
 
-    results = AnswerSheetResult.query.filter(
-        AnswerSheetResult.gabarito_id == gabarito_id,
-        AnswerSheetResult.student_id.in_(student_ids),
+    from app.services.application_cycle_service import scope_answer_sheet_query
+
+    results = scope_answer_sheet_query(
+        AnswerSheetResult.query.filter(
+            AnswerSheetResult.gabarito_id == gabarito_id,
+            AnswerSheetResult.student_id.in_(student_ids),
+        ),
+        AnswerSheetResult,
+        gabarito_id,
     ).all()
     result_by_student = {row.student_id: row for row in results}
 

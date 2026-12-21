@@ -1585,6 +1585,14 @@ def deletar_avaliacao(test_id):
             logging.error(f"❌ Avaliação não encontrada: {test_id}")
             return jsonify({"error": "Test not found"}), 404
 
+        confirm = (request.args.get("confirm") or "").strip().lower()
+        body = request.get_json(silent=True) or {}
+        if confirm not in {"true", "1", "yes"} and str(body.get("confirm", "")).lower() not in {"true", "1", "yes"}:
+            return jsonify({
+                "error": "Exclusão completa da prova exige confirmação explícita (confirm=true).",
+                "requires_confirmation": True,
+            }), 400
+
         logging.info(f"📋 Avaliação encontrada: {test.title} (criada por: {test.created_by})")
         
         # Verificar se o professor só pode deletar suas próprias avaliações
@@ -1708,6 +1716,10 @@ def deletar_avaliacao(test_id):
                 f"🗑️ Excluídos {deleted_answer_sheet_gabaritos} answer_sheet_gabaritos para teste {test_id}"
             )
         
+        from app.models.testApplication import TestApplication
+
+        TestApplication.query.filter_by(test_id=str(test_id)).delete(synchronize_session=False)
+
         # 8. Finalmente, excluir o teste
         db.session.delete(test)
         logging.info("🗑️ Excluindo a avaliação principal...")
@@ -1722,6 +1734,57 @@ def deletar_avaliacao(test_id):
         db.session.rollback()
         logging.error(f"❌ Erro ao deletar avaliação {test_id}: {str(e)}", exc_info=True)
         return jsonify({"error": "Error deleting test", "details": str(e)}), 500
+
+@bp.route('/<string:test_id>/applications', methods=['GET'])
+@jwt_required()
+@role_required("admin", "professor", "coordenador", "diretor", "tecadm")
+def listar_aplicacoes_avaliacao(test_id):
+    """Lista os ciclos anuais da prova e o ano sugerido para uma nova aplicação."""
+    from app.services.application_cycle_service import list_test_applications, suggested_year
+
+    test = Test.query.get(test_id)
+    if not test:
+        return jsonify({"error": "Test not found"}), 404
+    year = suggested_year()
+    applications = [row.to_dict() for row in list_test_applications(str(test_id))]
+    existing = next((row for row in applications if row["year"] == year), None)
+    return jsonify({
+        "test_id": str(test_id),
+        "suggested_year": year,
+        "existing_application_for_suggested_year": existing,
+        "applications": applications,
+    }), 200
+
+
+@bp.route('/<string:test_id>/applications/<string:application_id>', methods=['DELETE'])
+@jwt_required()
+@role_required("admin", "professor", "coordenador", "diretor", "tecadm")
+def excluir_aplicacao_avaliacao(test_id, application_id):
+    """Exclui somente um ciclo anual. Preserva o instrumento e os demais ciclos."""
+    from app.services.application_cycle_service import (
+        CycleResolutionError,
+        delete_test_application,
+        get_test_application,
+    )
+
+    application = get_test_application(application_id)
+    if not application or str(application.test_id) != str(test_id):
+        return jsonify({"error": "Aplicação não encontrada"}), 404
+    try:
+        counts = delete_test_application(application_id)
+        db.session.commit()
+        return jsonify({
+            "message": "Aplicação excluída",
+            "deleted": counts,
+        }), 200
+    except CycleResolutionError as exc:
+        db.session.rollback()
+        return jsonify(exc.payload), exc.status
+    except Exception as exc:
+        db.session.rollback()
+        logging.error("Erro ao excluir aplicação %s: %s", application_id, exc, exc_info=True)
+        return jsonify({"error": "Erro ao excluir aplicação", "details": str(exc)}), 500
+
 
 @bp.route('/<string:test_id>/apply', methods=['POST'])
 @jwt_required()
@@ -1810,6 +1873,18 @@ def aplicar_avaliacao_classe(test_id):
         # Obter timezone do payload (padrão: America/Sao_Paulo)
         timezone = data.get('timezone', 'America/Sao_Paulo')
 
+        from app.services.application_cycle_service import (
+            CycleResolutionError,
+            get_or_create_test_application,
+            resolve_apply_year,
+            find_class_test,
+        )
+        try:
+            cycle_year = resolve_apply_year(data)
+        except CycleResolutionError as exc:
+            return jsonify(exc.payload), exc.status
+        cycle, cycle_created = get_or_create_test_application(str(test_id), cycle_year)
+
         sync_configured_classes = data.get('sync_configured_classes', True)
         classes_to_process, skipped_classes = merge_apply_classes_payload(
             test,
@@ -1838,11 +1913,17 @@ def aplicar_avaliacao_classe(test_id):
                 errors.append(f"class_id inválido: {class_id}")
                 continue
             
-            # Verificar se já existe uma aplicação para esta classe e avaliação
-            existing_application = ClassTest.query.filter_by(
-                class_id=class_id_uuid,
-                test_id=str(test_id)
-            ).first()
+            # Reaplicação no mesmo ano reutiliza o ClassTest do ciclo.
+            # Ano diferente cria vínculo novo e não altera o ciclo anterior.
+            existing_application = find_class_test(
+                class_id_uuid, str(test_id), cycle.id
+            )
+            if (
+                existing_application
+                and getattr(existing_application, "application_id", None)
+                and str(existing_application.application_id) != str(cycle.id)
+            ):
+                existing_application = None
 
             if existing_application:
                 # Atualizar aplicação existente com novas datas
@@ -1876,6 +1957,8 @@ def aplicar_avaliacao_classe(test_id):
                     
                     # ✅ REGRA 3: Salvar o nome do timezone
                     existing_application.timezone = timezone
+                    if not getattr(existing_application, "application_id", None):
+                        existing_application.application_id = cycle.id
                         
                     class_id_str = str(class_id_uuid)
                     applied_classes.append(class_id_str)
@@ -1913,6 +1996,7 @@ def aplicar_avaliacao_classe(test_id):
                 class_test = ClassTest(
                     class_id=class_id_uuid,
                     test_id=test_id,
+                    application_id=cycle.id,
                     application=application_dt.isoformat() if application_dt else None,
                     expiration=expiration_dt.isoformat() if expiration_dt else None,
                     timezone=timezone
@@ -1941,6 +2025,10 @@ def aplicar_avaliacao_classe(test_id):
                 "created": len(created_classes),
                 "updated": len(updated_classes),
                 "skipped": len(skipped_classes),
+                "application_id": cycle.id,
+                "year": cycle.year,
+                "application_created": cycle_created,
+                "suggested_year": cycle_year,
             }
             
             if errors:
@@ -2002,10 +2090,28 @@ def aplicar_avaliacao_olympics(test_id):
         expiration = data.get('expiration')
         timezone = data.get('timezone', 'America/Sao_Paulo')
 
+        from app.services.application_cycle_service import (
+            CycleResolutionError,
+            get_or_create_test_application,
+            resolve_apply_year,
+        )
+        try:
+            cycle_year = resolve_apply_year(data)
+        except CycleResolutionError as exc:
+            return jsonify(exc.payload), exc.status
+        cycle, _cycle_created = get_or_create_test_application(str(test_id), cycle_year)
+
         existing = StudentTestOlimpics.query.filter_by(
             student_id=student_id,
-            test_id=str(test_id)
+            application_id=cycle.id,
         ).first()
+        if existing is None:
+            legacy = StudentTestOlimpics.query.filter_by(
+                student_id=student_id,
+                test_id=str(test_id),
+            ).filter(StudentTestOlimpics.application_id.is_(None)).first()
+            if legacy is not None:
+                existing = legacy
 
         if existing:
             try:
@@ -2026,6 +2132,8 @@ def aplicar_avaliacao_olympics(test_id):
                     existing.expiration = expiration_dt.isoformat()
 
                 existing.timezone = timezone
+                if not getattr(existing, "application_id", None):
+                    existing.application_id = cycle.id
             except (ValueError, TypeError) as e:
                 return jsonify({"error": "Invalid date format", "details": str(e)}), 400
         else:
@@ -2054,6 +2162,7 @@ def aplicar_avaliacao_olympics(test_id):
                 olympics = StudentTestOlimpics(
                     student_id=student_id,
                     test_id=str(test_id),
+                    application_id=cycle.id,
                     application=app_val,
                     expiration=exp_val,
                     timezone=timezone
@@ -2068,7 +2177,9 @@ def aplicar_avaliacao_olympics(test_id):
         return jsonify({
             "message": "Test applied to student successfully",
             "student_id": student_id,
-            "test_id": str(test_id)
+            "test_id": str(test_id),
+            "application_id": cycle.id,
+            "year": cycle.year,
         }), 201
 
     except IntegrityError as e:
@@ -2147,14 +2258,26 @@ def listar_alunos_aplicados_individualmente(test_id):
             student = Student.query.filter_by(user_id=user.get('id')).first()
             if not student:
                 return jsonify({"students": []}), 200
-            record = StudentTestOlimpics.query.filter_by(
-                test_id=str(test_id),
-                student_id=str(student.id)
+            from app.services.application_cycle_service import cycle_filter_from_request
+
+            record = cycle_filter_from_request(
+                StudentTestOlimpics.query.filter_by(
+                    test_id=str(test_id),
+                    student_id=str(student.id),
+                ),
+                StudentTestOlimpics,
+                [str(test_id)],
             ).first()
             student_ids = [str(student.id)] if record else []
             return jsonify({"students": student_ids}), 200
 
-        records = StudentTestOlimpics.query.filter_by(test_id=str(test_id)).all()
+        from app.services.application_cycle_service import cycle_filter_from_request
+
+        records = cycle_filter_from_request(
+            StudentTestOlimpics.query.filter_by(test_id=str(test_id)),
+            StudentTestOlimpics,
+            [str(test_id)],
+        ).all()
         student_ids = [r.student_id for r in records]
         return jsonify({"students": student_ids}), 200
 
@@ -2174,7 +2297,9 @@ def listar_classes_avaliacao(test_id):
         if not test:
             return jsonify({"error": "Test not found"}), 404
 
-        class_tests = ClassTest.query.filter_by(test_id=str(test_id)).all()
+        from app.services.application_cycle_service import report_class_tests
+
+        class_tests = report_class_tests(test_id)
         classes_info = resolve_test_classes(test, class_tests)
 
         if not classes_info:
@@ -2739,8 +2864,34 @@ def listar_avaliacoes_minha_classe():
         grade_obj = Grade.query.get(class_obj.grade_id) if class_obj else None
 
         # Criar mapas para ambos os tipos de aplicação (ambos funcionam simultaneamente)
-        class_test_map = {ct.test_id: ct for ct in class_tests}
-        olympics_map = {o.test_id: o for o in olympics}
+        def _prefer_current_link(rows):
+            from app.services.application_cycle_service import (
+                _class_test_window_open,
+                get_test_application,
+            )
+
+            def _year(row):
+                app_id = getattr(row, "application_id", None)
+                app = get_test_application(app_id) if app_id else None
+                return int(app.year) if app and app.year else 0
+
+            chosen = {}
+            for row in rows:
+                key = row.test_id
+                prev = chosen.get(key)
+                if prev is None:
+                    chosen[key] = row
+                    continue
+                row_open = _class_test_window_open(row)
+                prev_open = _class_test_window_open(prev)
+                if row_open and not prev_open:
+                    chosen[key] = row
+                elif row_open == prev_open and _year(row) >= _year(prev):
+                    chosen[key] = row
+            return chosen
+
+        class_test_map = _prefer_current_link(class_tests)
+        olympics_map = _prefer_current_link(olympics)
         # Combinar IDs de ambos os tipos (união de sets - ambos são incluídos)
         all_test_ids = list(set(class_test_map.keys()) | set(olympics_map.keys()))
 
@@ -2775,7 +2926,11 @@ def listar_avaliacoes_minha_classe():
         sessions = TestSession.query.filter_by(student_id=student.id).filter(
             TestSession.test_id.in_(all_test_ids)
         ).all()
-        sessions_dict = {session.test_id: session for session in sessions}
+        sessions_dict = {}
+        for session in sessions:
+            app_id = str(getattr(session, "application_id", "") or "")
+            sessions_dict[(session.test_id, app_id)] = session
+            sessions_dict.setdefault((session.test_id, ""), session)
 
         # Cache de current_time por timezone (evita pytz/timezone por teste)
         _current_time_cache = {}
@@ -2796,7 +2951,8 @@ def listar_avaliacoes_minha_classe():
 
         for test in tests:
             app_record, app_source = app_record_for(test.id)
-            session = sessions_dict.get(test.id)
+            app_id = str(getattr(app_record, "application_id", "") or "") if app_record else ""
+            session = sessions_dict.get((test.id, app_id)) or sessions_dict.get((test.id, ""))
             
             # Verificar se a avaliação está disponível para o aluno
             is_available = False
@@ -2877,6 +3033,7 @@ def listar_avaliacoes_minha_classe():
                 duration_min = int(duration_min)
             test_info = {
                 "test_id": test.id,
+                "application_id": app_id or None,
                 "title": test.title,
                 "description": test.description,
                 "type": test.type,
@@ -2903,6 +3060,7 @@ def listar_avaliacoes_minha_classe():
                 "application_info": {
                     "class_test_id": app_record.id if app_source == "class" else None,
                     "student_test_olimpics_id": app_record.id if app_source == "olympics" else None,
+                    "application_id": app_id or None,
                     "application": app_record.application if app_record.application else None,
                     "expiration": app_record.expiration if app_record.expiration else None,
                     "timezone": app_record.timezone,
@@ -3012,50 +3170,49 @@ def start_test_session(test_id):
         # Em public essas tabelas podem não existir; consultar no tenant nesse caso
         class_test = None
         olympics = None
+        cycle = None
+        requested_application_id = None
         try:
-            class_test = ClassTest.query.filter_by(
-                class_id=student.class_id,
-                test_id=test_id
-            ).first()
+            body = request.get_json(silent=True) or {}
+            requested_application_id = (
+                body.get("application_id") or request.args.get("application_id")
+            )
+        except Exception:
+            requested_application_id = None
+        from app.services.application_cycle_service import (
+            CycleResolutionError,
+            completed_session_for_cycle,
+            in_progress_session_for_cycle,
+            resolve_student_application,
+        )
+        try:
+            cycle, class_test, olympics = resolve_student_application(
+                student,
+                str(test_id),
+                application_id=requested_application_id,
+                log_legacy=not requested_application_id,
+            )
+        except CycleResolutionError as exc:
+            return jsonify(exc.payload), exc.status
         except (SQLAlchemyError, Exception) as e:
             err_lower = str(e).lower()
             if 'class_test' in err_lower and ('does not exist' in err_lower or 'undefinedtable' in err_lower):
-                if test_schema == "public":
-                    ctx = get_current_tenant_context()
-                    tenant_schema = (ctx.schema if (ctx and ctx.has_tenant_context) else None) or None
-                    if tenant_schema and tenant_schema != "public":
-                        try:
-                            set_search_path(tenant_schema)
-                            class_test = ClassTest.query.filter_by(
-                                class_id=student.class_id,
-                                test_id=test_id
-                            ).first()
-                        finally:
-                            set_search_path(test_schema or "public")
-            else:
                 logging.warning(f"ClassTest query failed: {e}")
-        try:
-            olympics = StudentTestOlimpics.query.filter_by(
-                student_id=student.id,
-                test_id=str(test_id)
-            ).first()
-        except (SQLAlchemyError, Exception) as e:
-            error_str = str(e).lower()
-            if 'student_test_olimpics' in error_str or 'does not exist' in error_str or 'undefinedtable' in error_str:
-                if test_schema == "public":
-                    ctx = get_current_tenant_context()
-                    tenant_schema = (ctx.schema if (ctx and ctx.has_tenant_context) else None) or None
-                    if tenant_schema and tenant_schema != "public":
-                        try:
-                            set_search_path(tenant_schema)
-                            olympics = StudentTestOlimpics.query.filter_by(
-                                student_id=student.id,
-                                test_id=str(test_id)
-                            ).first()
-                        finally:
-                            set_search_path(test_schema or "public")
             else:
-                logging.warning(f"StudentTestOlimpics query failed: {e}")
+                logging.warning(f"Falha ao resolver ciclo da aplicação: {e}")
+                try:
+                    class_test = ClassTest.query.filter_by(
+                        class_id=student.class_id,
+                        test_id=test_id
+                    ).first()
+                    olympics = StudentTestOlimpics.query.filter_by(
+                        student_id=student.id,
+                        test_id=str(test_id)
+                    ).first()
+                except Exception as inner:
+                    logging.warning(f"ClassTest/Olimpics query failed: {inner}")
+
+        cycle_application_id = getattr(cycle, "id", None)
 
         # Priorizar StudentTestOlimpics se ambos existirem (mais específico para o aluno)
         # Ambos funcionam simultaneamente - não há exclusão mútua
@@ -3084,12 +3241,21 @@ def start_test_session(test_id):
 
         # Se for prova de competição (StudentTestOlimpics) e já existir sessão em andamento,
         # retornar essa sessão sem validar application/expiration (evita 410 quando o front chama /test/start-session)
+        completed_session = completed_session_for_cycle(
+            student.id, str(test_id), cycle_application_id
+        )
+        if completed_session:
+            return jsonify({
+                "error": "Avaliação já concluída neste ciclo",
+                "session_id": completed_session.id,
+                "application_id": cycle_application_id,
+                "status": completed_session.status,
+            }), 409
+
         if app_record is olympics:
-            existing_for_test = TestSession.query.filter_by(
-                student_id=student.id,
-                test_id=test_id,
-                status='em_andamento',
-            ).first()
+            existing_for_test = in_progress_session_for_cycle(
+                student.id, str(test_id), cycle_application_id
+            )
             if existing_for_test:
                 dur = getattr(test, 'duration', None)
                 dur = int(dur) if dur is not None else existing_for_test.time_limit_minutes
@@ -3144,12 +3310,10 @@ def start_test_session(test_id):
             if current_time > expiration_dt:
                 return jsonify({"error": "Avaliação expirada"}), 410
         
-        # Verificar se já existe sessão ativa para este aluno/teste
-        existing_session = TestSession.query.filter_by(
-            student_id=student.id,
-            test_id=test_id,
-            status='em_andamento'
-        ).first()
+        # Verificar se já existe sessão ativa para este aluno neste ciclo
+        existing_session = in_progress_session_for_cycle(
+            student.id, str(test_id), cycle_application_id
+        )
         
         if existing_session:
             dur = getattr(test, 'duration', None)
@@ -3221,6 +3385,7 @@ def start_test_session(test_id):
         session = TestSession(
             student_id=student.id,
             test_id=test_id,
+            application_id=cycle_application_id,
             time_limit_minutes=duration_minutes,
             ip_address=request.remote_addr,
             user_agent=request.headers.get('User-Agent')
@@ -3236,6 +3401,8 @@ def start_test_session(test_id):
             "time_limit_minutes": session.time_limit_minutes,
             "duration_minutes": duration_minutes,
             "duration": duration_minutes,
+            "application_id": cycle_application_id,
+            "year": getattr(cycle, "year", None),
         }), 201
         
     except Exception as e:
@@ -3976,7 +4143,13 @@ def comparar_avaliacoes():
         results_check_start = time.time()
         from app.models.evaluationResult import EvaluationResult
         for test_id in test_ids:
-            results = EvaluationResult.query.filter_by(test_id=test_id).all()
+            from app.services.application_cycle_service import cycle_filter_from_request
+
+            results = cycle_filter_from_request(
+                EvaluationResult.query.filter_by(test_id=test_id),
+                EvaluationResult,
+                [str(test_id)],
+            ).all()
             if not results:
                 return jsonify({"error": f"Avaliação {test_id} não possui resultados calculados"}), 400
         
@@ -4118,7 +4291,13 @@ def comparar_avaliacoes_por_grupos():
 
         from app.models.evaluationResult import EvaluationResult
         for test_id in test_ids:
-            if not EvaluationResult.query.filter_by(test_id=test_id).first():
+            from app.services.application_cycle_service import cycle_filter_from_request
+
+            if not cycle_filter_from_request(
+                EvaluationResult.query.filter_by(test_id=test_id),
+                EvaluationResult,
+                [str(test_id)],
+            ).first():
                 return jsonify({"error": f"Avaliação {test_id} não possui resultados calculados"}), 400
 
         from app.models.city import City

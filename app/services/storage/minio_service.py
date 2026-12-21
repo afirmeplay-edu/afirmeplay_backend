@@ -338,6 +338,14 @@ class MinIOService:
             Dict com informações do upload ou None se falhar
         """
         object_name = f"gabaritos/{gabarito_id}/cartoes.zip"
+        try:
+            from app.services.application_cycle_service import resolve_answer_sheet_application
+
+            sheet = resolve_answer_sheet_application(gabarito_id, create_if_missing=True)
+            if sheet is not None:
+                object_name = f"gabaritos/{gabarito_id}/{sheet.id}/cartoes.zip"
+        except Exception:
+            pass
         return self.upload_file(
             bucket_name=self.BUCKETS['ANSWER_SHEETS'],
             object_name=object_name,
@@ -357,6 +365,16 @@ class MinIOService:
             Dict com informações do upload ou None se falhar
         """
         object_name = f"{test_id}/all_forms.zip"
+        try:
+            from app.services.application_cycle_service import (
+                get_or_create_test_application,
+                resolve_apply_year,
+            )
+
+            cycle, _ = get_or_create_test_application(str(test_id), resolve_apply_year({}))
+            object_name = f"{test_id}/{cycle.id}/all_forms.zip"
+        except Exception:
+            pass
         return self.upload_file(
             bucket_name=self.BUCKETS['PHYSICAL_TESTS'],
             object_name=object_name,

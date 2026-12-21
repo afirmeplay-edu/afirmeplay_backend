@@ -9,10 +9,18 @@ from app.models.testSession import TestSession
 
 class EvaluationResult(db.Model):
     __tablename__ = 'evaluation_results'
-    __table_args__ = {"schema": "tenant"}
+    __table_args__ = (
+        db.UniqueConstraint(
+            "student_id", "application_id", name="uq_evaluation_result_student_application"
+        ),
+        {"schema": "tenant"},
+    )
 
     id = db.Column(db.String, primary_key=True, default=lambda: str(uuid.uuid4()))
     test_id = db.Column(db.String, db.ForeignKey('tenant.test.id'), nullable=False)
+    application_id = db.Column(
+        db.String, db.ForeignKey('tenant.test_applications.id'), nullable=True, index=True
+    )
     student_id = db.Column(db.String, db.ForeignKey('tenant.student.id'), nullable=False)
     # Sessões municipais ficam em `tenant.test_sessions` (traduzido para `city_*` via schema_translate_map).
     # Usar referência direta à coluna do model evita NoReferencedTableError no metadata.
@@ -76,6 +84,7 @@ class EvaluationResult(db.Model):
         return {
             'id': self.id,
             'test_id': self.test_id,
+            'application_id': self.application_id,
             'student_id': self.student_id,
             'session_id': self.session_id,
             'correct_answers': self.correct_answers,

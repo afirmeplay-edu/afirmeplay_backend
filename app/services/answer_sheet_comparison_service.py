@@ -132,7 +132,13 @@ class AnswerSheetComparisonService:
                         c
                         for c in AnswerSheetComparisonService._target_class_ids(gab.id)
                     ]
-                    results = AnswerSheetResult.query.filter_by(gabarito_id=gab.id).all()
+                    from app.services.application_cycle_service import scope_answer_sheet_query
+
+                    results = scope_answer_sheet_query(
+                        AnswerSheetResult.query.filter_by(gabarito_id=gab.id),
+                        AnswerSheetResult,
+                        gab.id,
+                    ).all()
                     participating = [
                         r for r in results if _participating_answer_sheet_result(r)
                     ]

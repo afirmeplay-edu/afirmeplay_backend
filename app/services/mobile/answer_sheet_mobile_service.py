@@ -224,9 +224,15 @@ def get_gabarito_student_results(gabarito_id: str, student_ids: List[str]) -> Di
     if not student_ids:
         return {}
     
-    results = AnswerSheetResult.query.filter(
-        AnswerSheetResult.gabarito_id == gabarito_id,
-        AnswerSheetResult.student_id.in_(student_ids)
+    from app.services.application_cycle_service import scope_answer_sheet_query
+
+    results = scope_answer_sheet_query(
+        AnswerSheetResult.query.filter(
+            AnswerSheetResult.gabarito_id == gabarito_id,
+            AnswerSheetResult.student_id.in_(student_ids),
+        ),
+        AnswerSheetResult,
+        gabarito_id,
     ).all()
     
     results_map: Dict[str, Optional[str]] = {str(sid): None for sid in student_ids}

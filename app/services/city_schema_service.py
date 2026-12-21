@@ -10,6 +10,7 @@ import logging
 from app import db
 from app.utils.tenant_middleware import city_id_to_schema_name
 from app.services.mobile.ddl import get_mobile_tables_ddl
+from app.services.application_cycle_ddl import get_application_cycle_ddl
 from app.afirme_ler.ddl import (
     get_afirme_ler_evaluation_tables_ddl,
     get_afirme_ler_written_test_tables_ddl,
@@ -1323,6 +1324,7 @@ def provision_city_schema(city_id: str, city_name: str, city_state: str) -> None
         cursor.execute(get_student_soft_delete_and_name_snapshot_ddl(schema_name))
         cursor.execute(get_municipality_availability_column_migrations_ddl(schema_name))
         cursor.execute(get_school_area_type_column_ddl(schema_name))
+        cursor.execute(get_application_cycle_ddl(schema_name))
 
         mobile_ddl = get_mobile_tables_ddl(schema_name)
         cursor.execute(mobile_ddl)

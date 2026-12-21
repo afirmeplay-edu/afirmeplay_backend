@@ -2372,9 +2372,15 @@ def _get_student_for_photo(student_id):
 def _get_existing_gabarito_answer_result(gabarito_id, student_id):
     from app.models.answerSheetResult import AnswerSheetResult
 
-    return AnswerSheetResult.query.filter_by(
-        gabarito_id=gabarito_id, student_id=student_id
-    ).first()
+    from app.services.application_cycle_service import (
+        find_answer_sheet_result,
+        resolve_answer_sheet_application,
+    )
+
+    sheet_app = resolve_answer_sheet_application(str(gabarito_id))
+    return find_answer_sheet_result(
+        gabarito_id, student_id, getattr(sheet_app, "id", None)
+    )
 
 
 @bp.route('/photo-scan/tests', methods=['GET'])
@@ -2621,6 +2627,7 @@ def _load_gabarito_for_photo(gabarito_id):
 def list_photo_scan_gabarito_students(gabarito_id):
     """Turmas e alunos de um cartão-resposta, com estado de correção (mesmo contrato da prova)."""
     from app.models.answerSheetResult import AnswerSheetResult
+    from app.services.application_cycle_service import scope_answer_sheet_query
     from app.services.cartao_resposta.manual_answer_sheet_service import (
         ManualAnswerSheetError,
         list_students_for_gabarito,
@@ -2658,7 +2665,11 @@ def list_photo_scan_gabarito_students(gabarito_id):
 
         scores = {
             str(r.student_id): r.score_percentage
-            for r in AnswerSheetResult.query.filter_by(gabarito_id=gabarito_id).all()
+            for r in scope_answer_sheet_query(
+                AnswerSheetResult.query.filter_by(gabarito_id=gabarito_id),
+                AnswerSheetResult,
+                gabarito_id,
+            ).all()
         }
 
         classes_map = {}

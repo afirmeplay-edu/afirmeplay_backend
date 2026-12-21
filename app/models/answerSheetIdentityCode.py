@@ -32,6 +32,18 @@ class AnswerSheetIdentityCode(db.Model):
     test_id = db.Column(
         db.String, db.ForeignKey("tenant.test.id"), nullable=True, index=True
     )
+    application_id = db.Column(
+        db.String,
+        db.ForeignKey("tenant.test_applications.id"),
+        nullable=True,
+        index=True,
+    )
+    answer_sheet_application_id = db.Column(
+        db.String,
+        db.ForeignKey("tenant.answer_sheet_applications.id"),
+        nullable=True,
+        index=True,
+    )
     created_at = db.Column(db.TIMESTAMP, default=datetime.utcnow)
 
     student = db.relationship("Student", foreign_keys=[student_id])
@@ -44,6 +56,8 @@ class AnswerSheetIdentityCode(db.Model):
             "student_id": self.student_id,
             "gabarito_id": self.gabarito_id,
             "test_id": self.test_id,
+            "application_id": self.application_id,
+            "answer_sheet_application_id": self.answer_sheet_application_id,
             "raw": self.code,
             "source": "token",
         }

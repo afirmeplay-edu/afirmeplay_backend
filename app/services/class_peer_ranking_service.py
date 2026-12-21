@@ -48,10 +48,23 @@ class ClassPeerRankingRequest:
     turno: Optional[str] = None
     alunos: Optional[str] = None
     alunos_informado: bool = False
+    answer_sheet_ids: List[str] = None  # type: ignore[assignment]
+
+    def __post_init__(self) -> None:
+        if self.answer_sheet_ids is None:
+            self.answer_sheet_ids = []
 
     @property
     def evaluation_id(self) -> str:
         return self.evaluation_ids[0] if self.evaluation_ids else ""
+
+    @property
+    def answer_sheet_id(self) -> str:
+        return self.answer_sheet_ids[0] if self.answer_sheet_ids else ""
+
+    @property
+    def uses_answer_sheet(self) -> bool:
+        return bool(self.answer_sheet_ids)
 
 
 class ClassPeerRankingService:
@@ -237,16 +250,17 @@ class ClassPeerRankingService:
         )
 
     @classmethod
-    def _parse_evaluation_ids(cls, args) -> List[str]:
-        raw_multi = args.get("evaluation_ids")
+    def _parse_id_csv(cls, args, *, multi_key: str, single_keys: Sequence[str]) -> List[str]:
+        raw_multi = args.get(multi_key)
         ids: List[str] = []
         if raw_multi and str(raw_multi).strip():
             ids = [x.strip() for x in str(raw_multi).split(",") if x.strip()]
         if not ids:
-            single = str(args.get("evaluation_id") or "").strip()
-            if single:
-                ids = [single]
-        # Mantém ordem e remove duplicatas.
+            for key in single_keys:
+                single = str(args.get(key) or "").strip()
+                if single:
+                    ids = [single]
+                    break
         seen = set()
         unique: List[str] = []
         for eid in ids:
@@ -254,9 +268,22 @@ class ClassPeerRankingService:
                 continue
             seen.add(eid)
             unique.append(eid)
+        return unique
+
+    @classmethod
+    def _parse_evaluation_ids(cls, args) -> List[str]:
+        unique = cls._parse_id_csv(args, multi_key="evaluation_ids", single_keys=("evaluation_id",))
         if not unique:
             raise ValueError("evaluation_id ou evaluation_ids é obrigatório.")
         return unique
+
+    @classmethod
+    def _parse_answer_sheet_ids(cls, args) -> List[str]:
+        return cls._parse_id_csv(
+            args,
+            multi_key="answer_sheet_ids",
+            single_keys=("answer_sheet_id", "gabarito_id"),
+        )
 
     @classmethod
     def build_request(cls, args) -> ClassPeerRankingRequest:
@@ -264,7 +291,18 @@ class ClassPeerRankingService:
         if scope not in {"municipio", "escola"}:
             raise ValueError("scope deve ser 'municipio' ou 'escola'.")
 
-        evaluation_ids = cls._parse_evaluation_ids(args)
+        evaluation_ids = cls._parse_id_csv(
+            args, multi_key="evaluation_ids", single_keys=("evaluation_id",)
+        )
+        answer_sheet_ids = cls._parse_answer_sheet_ids(args)
+        if evaluation_ids and answer_sheet_ids:
+            raise ValueError(
+                "Informe apenas evaluation_id/evaluation_ids ou answer_sheet_id/answer_sheet_ids."
+            )
+        if not evaluation_ids and not answer_sheet_ids:
+            raise ValueError(
+                "evaluation_id, evaluation_ids, answer_sheet_id ou answer_sheet_ids é obrigatório."
+            )
 
         page = max(1, int(args.get("page", 1) or 1))
         per_page = max(1, min(100, int(args.get("per_page", 20) or 20)))
@@ -305,6 +343,7 @@ class ClassPeerRankingService:
             turno=turno,
             alunos=alunos_filtro,
             alunos_informado="alunos" in args,
+            answer_sheet_ids=answer_sheet_ids,
         )
 
     @classmethod
@@ -315,6 +354,45 @@ class ClassPeerRankingService:
         if missing:
             raise ValueError(f"Avaliação(ões) não encontrada(s): {', '.join(missing)}")
         return [by_id[str(eid)] for eid in evaluation_ids]
+
+    @classmethod
+    def _resolve_gabaritos(cls, answer_sheet_ids: Sequence[str]) -> List[Any]:
+        from app.models.answerSheetGabarito import AnswerSheetGabarito
+
+        gabaritos = AnswerSheetGabarito.query.filter(
+            AnswerSheetGabarito.id.in_([str(item) for item in answer_sheet_ids])
+        ).all()
+        by_id = {str(item.id): item for item in gabaritos}
+        missing = [gid for gid in answer_sheet_ids if str(gid) not in by_id]
+        if missing:
+            raise ValueError(f"Cartão(ões) resposta não encontrado(s): {', '.join(missing)}")
+        return [by_id[str(gid)] for gid in answer_sheet_ids]
+
+    @classmethod
+    def _gabarito_as_instrument(cls, gabarito: Any) -> Any:
+        """Adapta o gabarito ao formato usado pelo pipeline de consolidação (id/title/course/subject)."""
+        linked = None
+        test_id = str(getattr(gabarito, "test_id", "") or "").strip()
+        if test_id:
+            linked = Test.query.filter(Test.id == test_id).first()
+        return SimpleNamespace(
+            id=str(gabarito.id),
+            title=getattr(gabarito, "title", None) or "",
+            course=getattr(linked, "course", None) if linked else None,
+            subject=getattr(linked, "subject", None) if linked else None,
+        )
+
+    @classmethod
+    def _resolve_instruments(cls, req: ClassPeerRankingRequest) -> List[Any]:
+        if req.uses_answer_sheet:
+            return [cls._gabarito_as_instrument(item) for item in cls._resolve_gabaritos(req.answer_sheet_ids)]
+        return cls._resolve_tests(req.evaluation_ids)
+
+    @classmethod
+    def _instrument_ids(cls, req: ClassPeerRankingRequest) -> List[str]:
+        if req.uses_answer_sheet:
+            return [str(item) for item in req.answer_sheet_ids]
+        return [str(item) for item in req.evaluation_ids]
 
     @classmethod
     def _evaluation_titles_payload(cls, tests: Sequence[Test]) -> Dict[str, Any]:
@@ -345,7 +423,7 @@ class ClassPeerRankingService:
         req: ClassPeerRankingRequest,
     ) -> Tuple[List[Dict[str, Any]], Dict[str, Any], List[Test]]:
         """Carrega e filtra linhas de alunos (base comum peer + consolidado)."""
-        tests = cls._resolve_tests(req.evaluation_ids)
+        tests = cls._resolve_instruments(req)
         course_name_by_test_id = cls._resolve_course_names_by_test_id(tests)
         scope = cls._resolve_and_authorize_scope(user, req)
         results = cls._load_latest_results(req, scope)
@@ -450,6 +528,8 @@ class ClassPeerRankingService:
 
     @classmethod
     def get_report(cls, user: Dict[str, Any], req: ClassPeerRankingRequest) -> Dict[str, Any]:
+        if req.uses_answer_sheet:
+            raise ValueError("O ranking de turmas iguais aceita apenas avaliações online.")
         rows, scope, tests = cls._collect_student_rows(user, req)
         if not rows:
             return cls._empty_payload(req, scope, tests)
@@ -524,14 +604,14 @@ class ClassPeerRankingService:
         tests: Optional[Sequence[Test]] = None,
     ) -> Dict[str, Any]:
         resolved_tests = list(tests) if tests is not None else []
-        if not resolved_tests and req.evaluation_ids:
+        if not resolved_tests and (req.evaluation_ids or req.answer_sheet_ids):
             try:
-                resolved_tests = cls._resolve_tests(req.evaluation_ids)
+                resolved_tests = cls._resolve_instruments(req)
             except ValueError:
                 resolved_tests = []
         titles = cls._evaluation_titles_payload(resolved_tests) if resolved_tests else {
-            "evaluation_id": req.evaluation_id,
-            "evaluation_ids": list(req.evaluation_ids),
+            "evaluation_id": req.answer_sheet_id or req.evaluation_id,
+            "evaluation_ids": list(req.answer_sheet_ids or req.evaluation_ids),
             "evaluation_title": None,
             "evaluations": [],
         }
@@ -785,11 +865,108 @@ class ClassPeerRankingService:
         return merged
 
     @classmethod
+    def _answer_sheet_result_as_instrument(cls, result: Any) -> Any:
+        """Mapeia AnswerSheetResult para o mesmo formato do pipeline de EvaluationResult."""
+        return SimpleNamespace(
+            id=getattr(result, "id", None),
+            student_id=getattr(result, "student_id", None),
+            test_id=str(getattr(result, "gabarito_id", "") or ""),
+            grade=getattr(result, "grade", None),
+            proficiency=getattr(result, "proficiency", None),
+            classification=getattr(result, "classification", None),
+            correct_answers=getattr(result, "correct_answers", None),
+            total_questions=getattr(result, "total_questions", None),
+            score_percentage=getattr(result, "score_percentage", None),
+            subject_results=getattr(result, "proficiency_by_subject", None) or {},
+            class_id_snapshot=getattr(result, "class_id_snapshot", None),
+            school_id_snapshot=getattr(result, "school_id_snapshot", None),
+            grade_id_snapshot=getattr(result, "grade_id_snapshot", None),
+            calculated_at=getattr(result, "corrected_at", None),
+        )
+
+    @classmethod
+    def _load_answer_sheet_results(
+        cls, req: ClassPeerRankingRequest, scope: Dict[str, Any]
+    ) -> List[Any]:
+        from app.models.answerSheetResult import AnswerSheetResult
+
+        gabarito_ids = [str(gid) for gid in req.answer_sheet_ids]
+        gab_filter = (
+            AnswerSheetResult.gabarito_id == gabarito_ids[0]
+            if len(gabarito_ids) == 1
+            else AnswerSheetResult.gabarito_id.in_(gabarito_ids)
+        )
+
+        if req.scope == "municipio":
+            in_city_schools = db.session.query(School.id).filter(School.city_id == str(req.municipio))
+            city_students = (
+                db.session.query(Student.id)
+                .join(School, Student.school_id == School.id)
+                .filter(School.city_id == str(req.municipio))
+            )
+            base_q = AnswerSheetResult.query.filter(
+                gab_filter,
+                or_(
+                    AnswerSheetResult.school_id_snapshot.in_(in_city_schools),
+                    and_(
+                        AnswerSheetResult.school_id_snapshot.is_(None),
+                        AnswerSheetResult.student_id.in_(city_students),
+                    ),
+                ),
+            )
+        else:
+            school_id = str(req.escola)
+            legacy_students = db.session.query(Student.id).filter(Student.school_id == school_id)
+            base_q = AnswerSheetResult.query.filter(
+                gab_filter,
+                or_(
+                    AnswerSheetResult.school_id_snapshot == school_id,
+                    and_(
+                        AnswerSheetResult.school_id_snapshot.is_(None),
+                        AnswerSheetResult.class_id_snapshot.is_(None),
+                        AnswerSheetResult.student_id.in_(legacy_students),
+                    ),
+                ),
+            )
+
+        return [cls._answer_sheet_result_as_instrument(row) for row in base_q.all()]
+
+    @classmethod
+    def _finalize_instrument_results(
+        cls,
+        req: ClassPeerRankingRequest,
+        results: List[Any],
+        tests: Sequence[Any],
+    ) -> List[Any]:
+        if req.alunos_informado and not req.uses_answer_sheet:
+            results = cls._resultados_validos_do_recorte(req, results)
+
+        instrument_ids = cls._instrument_ids(req)
+        # Um instrumento: um aluno = tentativa mais recente.
+        if len(instrument_ids) <= 1:
+            latest_by_student: Dict[str, Any] = {}
+            for er in results:
+                sid = str(er.student_id)
+                latest_by_student[sid] = cls._prefer_newer_result(latest_by_student.get(sid), er)
+            return list(latest_by_student.values())
+
+        # Vários instrumentos (ex.: LP+MAT): média igual-peso por aluno.
+        return cls._merge_multi_instrument_student_results(
+            results,
+            evaluation_ids=instrument_ids,
+            tests=tests,
+        )
+
+    @classmethod
     def _load_latest_results(
         cls, req: ClassPeerRankingRequest, scope: Dict[str, Any]
     ) -> List[Any]:
+        tests = cls._resolve_instruments(req)
+        if req.uses_answer_sheet:
+            results = cls._load_answer_sheet_results(req, scope)
+            return cls._finalize_instrument_results(req, results, tests)
+
         evaluation_ids = [str(eid) for eid in req.evaluation_ids]
-        tests = cls._resolve_tests(evaluation_ids)
 
         if req.scope == "municipio":
             base_q = municipal_evaluation_results_query(str(req.municipio), evaluation_ids)
@@ -817,23 +994,7 @@ class ClassPeerRankingService:
             )
 
         results = base_q.all()
-        if req.alunos_informado:
-            results = cls._resultados_validos_do_recorte(req, results)
-
-        # Um instrumento: um aluno = tentativa mais recente.
-        if len(evaluation_ids) <= 1:
-            latest_by_student: Dict[str, Any] = {}
-            for er in results:
-                sid = str(er.student_id)
-                latest_by_student[sid] = cls._prefer_newer_result(latest_by_student.get(sid), er)
-            return list(latest_by_student.values())
-
-        # Vários instrumentos (ex.: LP+MAT): média igual-peso por aluno.
-        return cls._merge_multi_instrument_student_results(
-            results,
-            evaluation_ids=evaluation_ids,
-            tests=tests,
-        )
+        return cls._finalize_instrument_results(req, results, tests)
 
     @classmethod
     def _build_sections(

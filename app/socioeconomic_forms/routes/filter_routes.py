@@ -61,6 +61,9 @@ def _obter_series_com_aplicacoes_municipio_inse_saeb(
             .join(City, School.city_id == City.id)
             .filter(City.id == city.id)
         )
+        from app.services.application_cycle_service import apply_class_test_year_filter
+
+        query_series = apply_class_test_year_filter(query_series)
         if permissao["scope"] == "escola" and user.get("role") == "professor":
             teacher = Teacher.query.filter_by(user_id=user["id"]).first()
             if not teacher:
@@ -111,6 +114,9 @@ def _obter_avaliacoes_por_municipio_inse_saeb(
             test_query = test_query.join(School, School.id == cast(Class.school_id, String))
             test_query = test_query.join(City, School.city_id == City.id)
             test_query = test_query.filter(City.id == city.id)
+            from app.services.application_cycle_service import apply_class_test_year_filter
+
+            test_query = apply_class_test_year_filter(test_query)
             if serie_param:
                 test_query = test_query.join(Grade, Class.grade_id == Grade.id)
                 test_query = test_query.filter(cast(Grade.id, String) == serie_param)
@@ -123,6 +129,9 @@ def _obter_avaliacoes_por_municipio_inse_saeb(
             ).join(Class, ClassTest.class_id == Class.id).join(
                 School, School.id == cast(Class.school_id, String)
             ).join(City, School.city_id == City.id).filter(City.id == city.id)
+            from app.services.application_cycle_service import apply_class_test_year_filter
+
+            query_avaliacoes = apply_class_test_year_filter(query_avaliacoes)
             if serie_param:
                 query_avaliacoes = query_avaliacoes.join(Grade, Class.grade_id == Grade.id)
                 query_avaliacoes = query_avaliacoes.filter(cast(Grade.id, String) == serie_param)
@@ -157,6 +166,9 @@ def _obter_escolas_por_avaliacao_inse_saeb(
         ).join(City, School.city_id == City.id).filter(
             Test.id == avaliacao_id, City.id == city.id
         )
+        from app.services.application_cycle_service import apply_class_test_year_filter
+
+        query_escolas = apply_class_test_year_filter(query_escolas)
         if permissao['scope'] == 'escola':
             if user.get('role') in ['diretor', 'coordenador']:
                 manager = Manager.query.filter_by(user_id=user['id']).first()
@@ -203,6 +215,9 @@ def _obter_series_por_escola_avaliacao_inse_saeb(
         ).join(School, School.id == cast(Class.school_id, String)).join(
             City, School.city_id == City.id
         ).filter(Test.id == avaliacao_id, School.id == escola_id, City.id == city.id)
+        from app.services.application_cycle_service import apply_class_test_year_filter
+
+        query_series = apply_class_test_year_filter(query_series)
         series = query_series.distinct().all()
         return [{"id": str(s[0]), "nome": s[1], "name": s[1]} for s in series]
     except Exception as e:
@@ -232,6 +247,9 @@ def _obter_turmas_por_serie_avaliacao_inse_saeb(
         ).join(City, School.city_id == City.id).join(Grade, Class.grade_id == Grade.id).filter(
             Test.id == avaliacao_id, School.id == escola_id, Grade.id == serie_id, City.id == city.id
         )
+        from app.services.application_cycle_service import apply_class_test_year_filter
+
+        query_turmas = apply_class_test_year_filter(query_turmas)
         if permissao['scope'] == 'escola' and user.get('role') == 'professor':
             teacher = Teacher.query.filter_by(user_id=user['id']).first()
             if teacher:

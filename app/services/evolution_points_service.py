@@ -133,11 +133,23 @@ def _as_naive_utc(value: Any) -> datetime:
     return value
 
 
-def _earliest_application(test: Any) -> datetime:
+def _resolve_evolution_point(raw_id: str):
+    from app.services.application_cycle_service import get_test_application
+
+    application = get_test_application(str(raw_id))
+    if application is not None:
+        return str(application.test_id), str(application.id)
+    return str(raw_id), None
+
+
+def _earliest_application(test: Any, application_id: str = None) -> datetime:
     from app.models.classTest import ClassTest
 
     application_date = None
-    for class_test in ClassTest.query.filter_by(test_id=str(test.id)).all():
+    query = ClassTest.query.filter_by(test_id=str(test.id))
+    if application_id:
+        query = query.filter(ClassTest.application_id == str(application_id))
+    for class_test in query.all():
         if not class_test.application:
             continue
         try:
@@ -161,10 +173,14 @@ def _load_scoped_results(
     from app.models.evaluationResult import EvaluationResult
     from app.models.student import Student
     from app.routes.evaluation_results_routes import _dedupe_evaluation_results_by_student
+    from app.services.application_cycle_service import apply_cycle_filter
     from app.services.evaluation_result_snapshot import (
         class_ids_for_evaluation_in_scope,
         query_evaluation_results_for_class_group,
     )
+
+    test_id, application_id = _resolve_evolution_point(test_id)
+    application_ids = [application_id] if application_id else None
 
     if escopo_calculo:
         class_ids = class_ids_for_evaluation_in_scope(str(test_id), escopo_calculo)
@@ -172,18 +188,37 @@ def _load_scoped_results(
             student.id
             for student in Student.query.filter(Student.class_id.in_(class_ids)).all()
         ] if class_ids else []
-        results = query_evaluation_results_for_class_group(str(test_id), class_ids, base_ids).all()
+        results_q = query_evaluation_results_for_class_group(str(test_id), class_ids, base_ids)
+        if application_ids:
+            results_q = apply_cycle_filter(
+                results_q,
+                EvaluationResult.application_id,
+                application_ids,
+                test_column=EvaluationResult.test_id,
+                test_ids=[test_id],
+            )
+        results = results_q.all()
         results = _dedupe_evaluation_results_by_student(results)
         return _aplicar_recorte(test_id, class_ids, results, alunos_filtro, parear)
 
     from app.models.classTest import ClassTest
 
+    class_q = ClassTest.query.filter_by(test_id=str(test_id))
+    if application_id:
+        class_q = class_q.filter(ClassTest.application_id == application_id)
     class_ids = [
         class_test.class_id
-        for class_test in ClassTest.query.filter_by(test_id=str(test_id)).all()
+        for class_test in class_q.all()
         if class_test.class_id
     ]
-    results = EvaluationResult.query.filter_by(test_id=test_id).all()
+    results_q = EvaluationResult.query.filter_by(test_id=test_id)
+    results = apply_cycle_filter(
+        results_q,
+        EvaluationResult.application_id,
+        application_ids,
+        test_column=EvaluationResult.test_id,
+        test_ids=[test_id],
+    ).all()
     return _aplicar_recorte(test_id, class_ids, results, alunos_filtro, parear)
 
 
@@ -293,24 +328,34 @@ def build_comparison_points(
     from sqlalchemy.orm import joinedload
 
     flat = [test_id for group in points for test_id in group]
+    resolved = []
+    instrument_ids = []
+    for raw_id in flat:
+        test_id, application_id = _resolve_evolution_point(raw_id)
+        resolved.append((str(raw_id), test_id, application_id))
+        instrument_ids.append(test_id)
     tests = (
-        Test.query.filter(Test.id.in_(flat))
+        Test.query.filter(Test.id.in_(instrument_ids))
         .options(joinedload(Test.subject_rel), joinedload(Test.grade))
         .all()
     )
     by_id = {str(test.id): test for test in tests}
+    resolved_by_raw = {raw: (test_id, application_id) for raw, test_id, application_id in resolved}
     built: List[ComparisonPointData] = []
     for group in points:
         ordered = []
+        ordered_raw = []
         for test_id in group:
-            test = by_id.get(str(test_id))
+            instrument_id, application_id = resolved_by_raw.get(str(test_id), (str(test_id), None))
+            test = by_id.get(str(instrument_id))
             if test is None:
                 raise ValueError(f"Avaliações não encontradas: {test_id}")
             ordered.append(test)
+            ordered_raw.append(str(test_id))
         if len(ordered) == 1:
             test = ordered[0]
             results, class_ids = _load_scoped_results(
-                str(test.id),
+                ordered_raw[0],
                 escopo_calculo,
                 alunos_filtro=alunos_filtro,
                 parear=parear,
@@ -319,10 +364,12 @@ def build_comparison_points(
                 raise ValueError(f"Avaliação {test.id} não possui resultados no escopo")
             built.append(
                 ComparisonPointData(
-                    ids=[str(test.id)],
-                    point_id=str(test.id),
+                    ids=[ordered_raw[0]],
+                    point_id=ordered_raw[0],
                     title=test.title or "Avaliação",
-                    application_date=_earliest_application(test),
+                    application_date=_earliest_application(
+                        test, resolved_by_raw.get(ordered_raw[0], (None, None))[1]
+                    ),
                     course=_course_of(test),
                     created_at=getattr(test, "created_at", None),
                     results=results,
@@ -341,9 +388,9 @@ def build_comparison_points(
         combined_results = []
         class_ids: List[Any] = []
         seen_classes = set()
-        for test in ordered:
+        for test, raw_id in zip(ordered, ordered_raw):
             results, scoped_classes = _load_scoped_results(
-                str(test.id),
+                raw_id,
                 escopo_calculo,
                 alunos_filtro=alunos_filtro,
                 parear=parear,

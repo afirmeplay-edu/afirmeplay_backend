@@ -67,7 +67,8 @@ def _dedupe_results_by_student_instrument(
         iid = getattr(r, instrument_attr, None)
         if not sid or not iid:
             continue
-        key = (str(sid), str(iid))
+        cycle = getattr(r, "application_id", None) or iid
+        key = (str(sid), str(cycle))
         prev = best.get(key)
         if prev is None:
             best[key] = r
@@ -102,9 +103,12 @@ def _min_application_by_test(test_ids: List[str]) -> Dict[str, datetime]:
         parsed = _safe_parse_dt(ct.application) if ct.application else None
         if parsed is None:
             continue
-        tid = str(ct.test_id)
+        tid = str(getattr(ct, "application_id", None) or ct.test_id)
         if tid not in out or parsed < out[tid]:
             out[tid] = parsed
+        legacy = str(ct.test_id)
+        if legacy not in out or parsed < out[legacy]:
+            out[legacy] = parsed
     return out
 
 
@@ -167,7 +171,12 @@ class StudentEvolutionService:
                 test = tests_by_id.get(str(r.test_id))
                 if not test:
                     continue
-                app_dt = app_dates.get(str(test.id)) or _safe_parse_dt(test.created_at)
+                cycle_key = str(getattr(r, "application_id", None) or test.id)
+                app_dt = (
+                    app_dates.get(cycle_key)
+                    or app_dates.get(str(test.id))
+                    or _safe_parse_dt(getattr(r, "calculated_at", None))
+                )
                 if data_inicio is not None or data_fim is not None:
                     if app_dt is None or not _in_date_range(app_dt, data_inicio, data_fim):
                         continue
@@ -196,7 +205,9 @@ class StudentEvolutionService:
         timeline: List[Tuple[Test, datetime, EvaluationResult]],
     ) -> Dict[str, Any]:
         ordered_tests = [t for t, _, _ in timeline]
-        results_by_test = {str(r.test_id): r for _, _, r in timeline}
+        results_by_test = {
+            str(getattr(r, "application_id", None) or r.id): r for _, _, r in timeline
+        }
         grade_info_by_test = {
             str(test.id): EvaluationComparisonService._resolve_test_grade_info(test)
             for test in ordered_tests
@@ -211,6 +222,7 @@ class StudentEvolutionService:
                 grade_info_by_test.get(str(test.id)),
             )
             entry["result"] = _result_snapshot(result)
+            entry["application_id"] = getattr(result, "application_id", None)
             evaluations_data.append(entry)
 
         comparison_cache = None
@@ -231,8 +243,8 @@ class StudentEvolutionService:
         for i in range(len(ordered_tests) - 1):
             test_from = ordered_tests[i]
             test_to = ordered_tests[i + 1]
-            result_from = results_by_test.get(str(test_from.id))
-            result_to = results_by_test.get(str(test_to.id))
+            result_from = timeline[i][2]
+            result_to = timeline[i + 1][2]
             if not result_from or not result_to:
                 continue
             try:
@@ -356,7 +368,9 @@ class StudentEvolutionService:
         timeline: List[Tuple[AnswerSheetGabarito, datetime, AnswerSheetResult]],
     ) -> Dict[str, Any]:
         ordered = [g for g, _, _ in timeline]
-        results_by_gab = {str(r.gabarito_id): r for _, _, r in timeline}
+        results_by_gab = {
+            str(getattr(r, "application_id", None) or r.id): r for _, _, r in timeline
+        }
         grade_info_by_gab = {
             str(gab.id): AnswerSheetComparisonService._resolve_gabarito_grade_info(gab)
             for gab in ordered
@@ -371,14 +385,15 @@ class StudentEvolutionService:
                 grade_info_by_gab.get(str(gab.id)),
             )
             entry["result"] = _result_snapshot(result)
+            entry["application_id"] = getattr(result, "application_id", None)
             evaluations_data.append(entry)
 
         comparisons = []
         for i in range(len(ordered) - 1):
             gab_from = ordered[i]
             gab_to = ordered[i + 1]
-            result_from = results_by_gab.get(str(gab_from.id))
-            result_to = results_by_gab.get(str(gab_to.id))
+            result_from = timeline[i][2]
+            result_to = timeline[i + 1][2]
             if not result_from or not result_to:
                 continue
             try:

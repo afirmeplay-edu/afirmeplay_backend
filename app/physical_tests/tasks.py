@@ -18,6 +18,41 @@ from app import db
 
 logger = logging.getLogger(__name__)
 
+
+def _physical_zip_object_name(test_id: str) -> str:
+    try:
+        from app.services.application_cycle_service import (
+            get_or_create_test_application,
+            resolve_apply_year,
+        )
+
+        cycle, _ = get_or_create_test_application(str(test_id), resolve_apply_year({}))
+        return f"{test_id}/{cycle.id}/all_forms.zip"
+    except Exception:
+        logger.exception("Falha ao resolver ciclo do ZIP físico %s", test_id)
+        return f"{test_id}/all_forms.zip"
+
+
+def _store_physical_zip(test_id, upload_result) -> None:
+    try:
+        from app.models.physicalTestZip import PhysicalTestZip
+        from app.services.application_cycle_service import (
+            get_or_create_test_application,
+            resolve_apply_year,
+        )
+
+        cycle, _ = get_or_create_test_application(str(test_id), resolve_apply_year({}))
+        row = PhysicalTestZip.query.filter_by(application_id=cycle.id).first()
+        if row is None:
+            row = PhysicalTestZip(test_id=str(test_id), application_id=cycle.id)
+            db.session.add(row)
+        row.minio_url = upload_result.get("url")
+        row.minio_object_name = upload_result.get("object_name")
+        row.minio_bucket = upload_result.get("bucket")
+        row.zip_generated_at = datetime.utcnow()
+    except Exception:
+        logger.exception("Falha ao gravar ZIP físico do ciclo %s", test_id)
+
 _NON_RETRYABLE_MARKERS = (
     "não encontrada",
     "nao encontrada",
@@ -120,7 +155,7 @@ def upload_physical_test_zip_async(
         minio = MinIOService()
         upload_result = minio.upload_from_path(
             bucket_name=minio.BUCKETS['PHYSICAL_TESTS'],
-            object_name=f"{test_id}/all_forms.zip",
+            object_name=_physical_zip_object_name(test_id),
             file_path=zip_path
         )
         
@@ -139,6 +174,7 @@ def upload_physical_test_zip_async(
                 gabarito.minio_object_name = minio_object_name
                 gabarito.minio_bucket = minio_bucket
                 gabarito.zip_generated_at = datetime.utcnow()
+                _store_physical_zip(test_id, upload_result)
                 db.session.commit()
                 logger.info(f"[CELERY-UPLOAD] ✅ Gabarito atualizado com URL do MinIO")
             
@@ -808,7 +844,7 @@ def generate_physical_forms_async(
                         # Usar upload_from_path para não carregar ZIP inteiro em memória
                         upload_result = minio.upload_from_path(
                             bucket_name=minio.BUCKETS['PHYSICAL_TESTS'],
-                            object_name=f"{test_id}/all_forms.zip",
+                            object_name=_physical_zip_object_name(test_id),
                             file_path=zip_path
                         )
                         
@@ -845,6 +881,7 @@ def generate_physical_forms_async(
                                 )
                                 db.session.add(gabarito)
                                 logger.info(f"[CELERY] ✅ Gabarito criado com URL do MinIO (prova física)")
+                            _store_physical_zip(test_id, upload_result)
                             db.session.commit()
                         else:
                             logger.warning(f"[CELERY] ⚠️ Upload para MinIO falhou, mas PDFs foram gerados com sucesso")

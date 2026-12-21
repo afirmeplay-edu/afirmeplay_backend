@@ -218,7 +218,7 @@ def _add_multiple_choice_block(
     mark(doc, "Solução:")
     _add_muted(
         doc,
-        "Escreva só a letra correta (A, B, C…) ou marque [CORRETA] na alternativa.",
+        "Escreva só a letra correta (A, B, C…) ou marque [CORRETA] na alternativa. Se usar os dois, a letra precisa ser a mesma.",
     )
     doc.add_paragraph(solucao)
     mark(doc, end)
@@ -335,7 +335,7 @@ def build_questions_import_template(context: Dict[str, Any]) -> BytesIO:
         "Tipo: múltipla escolha, ditado ou produção escrita",
         "Dificuldade (opcional): copie um dos textos da lista abaixo",
         "Ditar (opcional): título, enunciado, apoio, alternativas A C",
-        "Múltipla escolha: marque [CORRETA] na alternativa ou informe só a letra em Solução",
+        "Múltipla escolha: marque [CORRETA] na alternativa ou informe só a letra em Solução. Se usar os dois, a letra precisa ser a mesma.",
         "Ditado: em Solução, coloque a palavra ditada",
         "Produção escrita: o enunciado é o comando; não use alternativas",
     ]:

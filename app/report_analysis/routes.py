@@ -85,8 +85,14 @@ def _dados_json_answer_sheet(gabarito_id: str, user: dict, scope_type: str, scop
         teacher_class_ids = get_teacher_classes(user.get("id"))
         if not teacher_class_ids:
             return jsonify({"error": "Professor não vinculado a nenhuma turma"}), 404
+        from app.services.application_cycle_service import scope_answer_sheet_query
+
         has_any = (
-            AnswerSheetResult.query.filter_by(gabarito_id=gabarito_id)
+            scope_answer_sheet_query(
+                AnswerSheetResult.query.filter_by(gabarito_id=gabarito_id),
+                AnswerSheetResult,
+                gabarito_id,
+            )
             .join(Student, AnswerSheetResult.student_id == Student.id)
             .filter(Student.class_id.in_(teacher_class_ids))
             .first()
@@ -145,8 +151,14 @@ def _status_answer_sheet(gabarito_id: str, user: dict, scope_type: str, scope_re
         teacher_class_ids = get_teacher_classes(user.get("id"))
         if not teacher_class_ids:
             return jsonify({"error": "Professor não vinculado a nenhuma turma"}), 404
+        from app.services.application_cycle_service import scope_answer_sheet_query
+
         has_any = (
-            AnswerSheetResult.query.filter_by(gabarito_id=gabarito_id)
+            scope_answer_sheet_query(
+                AnswerSheetResult.query.filter_by(gabarito_id=gabarito_id),
+                AnswerSheetResult,
+                gabarito_id,
+            )
             .join(Student, AnswerSheetResult.student_id == Student.id)
             .filter(Student.class_id.in_(teacher_class_ids))
             .first()

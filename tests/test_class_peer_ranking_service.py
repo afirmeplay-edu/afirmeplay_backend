@@ -65,6 +65,47 @@ class TestClassPeerRankingService(unittest.TestCase):
         self.assertEqual(req.evaluation_ids, ["e1", "e2"])
         self.assertEqual(req.evaluation_id, "e1")
 
+    def test_build_request_answer_sheet_only(self):
+        req = ClassPeerRankingService.build_request(
+            FakeArgs(
+                {
+                    "scope": "municipio",
+                    "answer_sheet_id": "g1",
+                    "municipio": "city-1",
+                }
+            )
+        )
+        self.assertEqual(req.answer_sheet_ids, ["g1"])
+        self.assertEqual(req.answer_sheet_id, "g1")
+        self.assertEqual(req.evaluation_ids, [])
+        self.assertTrue(req.uses_answer_sheet)
+
+    def test_build_request_answer_sheet_ids_csv(self):
+        req = ClassPeerRankingService.build_request(
+            FakeArgs(
+                {
+                    "scope": "municipio",
+                    "answer_sheet_ids": "g1, g2, g1",
+                    "municipio": "city-1",
+                }
+            )
+        )
+        self.assertEqual(req.answer_sheet_ids, ["g1", "g2"])
+        self.assertEqual(req.answer_sheet_id, "g1")
+
+    def test_build_request_rejects_mixed_instruments(self):
+        with self.assertRaisesRegex(ValueError, "apenas"):
+            ClassPeerRankingService.build_request(
+                FakeArgs(
+                    {
+                        "scope": "municipio",
+                        "municipio": "city-1",
+                        "evaluation_id": "e1",
+                        "answer_sheet_id": "g1",
+                    }
+                )
+            )
+
     def test_peer_key_normalizes_name_and_shift(self):
         self.assertEqual(
             ClassPeerRankingService._peer_key("A", "Manhã"),

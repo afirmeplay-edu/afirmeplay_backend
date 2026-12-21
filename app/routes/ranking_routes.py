@@ -228,10 +228,12 @@ def ranking_geral():
     """
     Ranking Geral consolidado: uma única listagem de alunos (sem seções por série/turma).
 
-    Query params (mesmos de /classes-peer):
+    Query params:
       - scope: municipio | escola
-      - evaluation_id / evaluation_ids
+      - evaluation_id / evaluation_ids — avaliações online
+      - answer_sheet_id / answer_sheet_ids — cartões-resposta (não misturar com evaluation_*)
       - municipio, escola, serie, turma_nome, turno
+      - alunos: recorte do fluxo de avaliação online
       - page, per_page: paginação global da lista de alunos
     """
     try:

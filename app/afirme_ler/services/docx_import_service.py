@@ -13,9 +13,13 @@ from app import db
 from app.models.grades import Grade
 from app.models.subject import Subject
 from app.question_import.docx_parser import parse_questions_docx
-from app.question_import.importer import validate_import_defaults
+from app.question_import.importer import _form_subject_id, _parse_subject_ids_list
 from app.afirme_ler.services.question_bank_service import (
+    QUESTION_TYPE_DICTATION,
+    QUESTION_TYPE_MULTIPLE_CHOICE,
+    QUESTION_TYPE_TEXT_PRODUCTION,
     QuestionBankService,
+    canonical_ler_question_type,
     parse_create_payload,
     validate_dictation_marks,
 )
@@ -28,6 +32,20 @@ from app.afirme_ler.services.written_test_service import (
 )
 
 MAX_DOCX_BYTES = 25 * 1024 * 1024
+INVALID_TYPE_MESSAGE = (
+    "Tipo de questão inválido. Use múltipla escolha, ditado ou produção escrita."
+)
+_SOLUTION_LETTER_RE = re.compile(r"^\s*([A-Ha-h])\s*\.?\s*$")
+_SCORE_META_RE = re.compile(
+    r"^(pontua[cç][aã]o|valor|value)\s*:\s*(.*)$",
+    re.IGNORECASE,
+)
+_UNKNOWN_SCORE_META_RE = re.compile(
+    r"metadado desconhecido:\s*pontua",
+    re.IGNORECASE,
+)
+_SECTION_START_RE = re.compile(r"^===\s*QUEST[AÃ]O\s*===$", re.IGNORECASE)
+_SECTION_END_RE = re.compile(r"^===\s*FIM\s*===$", re.IGNORECASE)
 
 
 def _is_uuid(value: Any) -> bool:
@@ -122,12 +140,56 @@ def _resolve_grade(meta: Dict[str, Any], defaults: Dict[str, Any]) -> str:
     raise ValueError("Série (grade) obrigatória. Selecione a série no formulário.")
 
 
+def _validate_ler_import_defaults(defaults: Dict[str, Any]) -> Dict[str, Any]:
+    """Mesma regra do importador do Play, com lookup de série por UUID."""
+    grade_raw = defaults.get("gradeId") or defaults.get("grade")
+    if not grade_raw or not _is_uuid(grade_raw):
+        raise ValueError(
+            "Campo obrigatório do formulário ausente: grade. "
+            "Selecione a série antes de baixar/enviar o arquivo."
+        )
+    grade = db.session.get(Grade, UUID(str(grade_raw).strip()))
+    if not grade:
+        raise ValueError(f"Série não encontrada para grade={grade_raw}")
+
+    subject_ids = _parse_subject_ids_list(
+        defaults.get("subjectIds") or defaults.get("subjects")
+    )
+    single = _form_subject_id(defaults)
+    if single and single not in subject_ids:
+        subject_ids.insert(0, single)
+
+    subjects: List[Dict[str, Any]] = []
+    seen = set()
+    for sid in subject_ids:
+        if sid in seen:
+            continue
+        seen.add(sid)
+        subject = db.session.get(Subject, sid)
+        if not subject:
+            raise ValueError(f"Disciplina não encontrada para subjectId={sid}")
+        subjects.append({"id": subject.id, "name": subject.name})
+
+    default_subject = subjects[0] if len(subjects) == 1 else None
+    if single and not default_subject:
+        default_subject = next((item for item in subjects if item["id"] == single), None)
+
+    return {
+        "gradeId": str(grade.id),
+        "gradeName": grade.name,
+        "subjects": subjects,
+        "defaultSubjectId": single or (subjects[0]["id"] if len(subjects) == 1 else None),
+        "allowedSubjectIds": [item["id"] for item in subjects] if subjects else None,
+        "defaultSubjectName": default_subject["name"] if default_subject else None,
+    }
+
+
 def _enrich_defaults(defaults: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     """Valida grade/disciplinas do form e acrescenta whitelist."""
     defaults = dict(defaults or {})
     if not defaults.get("grade") and not defaults.get("gradeId"):
         raise ValueError("Campo obrigatório do formulário ausente: grade.")
-    ctx = validate_import_defaults(defaults)
+    ctx = _validate_ler_import_defaults(defaults)
     merged = {
         **defaults,
         "grade": ctx.get("gradeId") or defaults.get("grade"),
@@ -189,9 +251,74 @@ def _merge_marks(block: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     return validate_dictation_marks(marks or None)
 
 
+def _normalize_import_value(raw: Any) -> Optional[str]:
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    return text.replace(",", ".")
+
+
+def _map_multiple_choice_option(opt: Dict[str, Any], index: int) -> Dict[str, Any]:
+    letter = str(opt.get("id") or opt.get("letter") or chr(65 + index)).strip().upper()
+    if "isCorrect" in opt:
+        is_correct = bool(opt.get("isCorrect"))
+    else:
+        is_correct = bool(opt.get("is_correct"))
+    item: Dict[str, Any] = {
+        "id": letter or chr(65 + index),
+        "text": "" if opt.get("text") is None else str(opt.get("text")),
+        "isCorrect": is_correct,
+    }
+    formatted = opt.get("formattedText") or opt.get("formatted_text")
+    if formatted:
+        item["formattedText"] = formatted
+    image = opt.get("image")
+    if image:
+        item["image"] = image
+    return item
+
+
+def _solution_letter(raw: Any) -> Optional[str]:
+    match = _SOLUTION_LETTER_RE.match(str(raw or ""))
+    if not match:
+        return None
+    return match.group(1).upper()
+
+
+def _apply_solution_gabarito(options: List[Dict[str, Any]], solution_text: Any) -> List[Dict[str, Any]]:
+    marked = [str(opt.get("id") or "").upper() for opt in options if opt.get("isCorrect")]
+    letter = _solution_letter(solution_text)
+    available = {str(opt.get("id") or "").upper() for opt in options}
+    if letter and letter not in available:
+        raise ValueError(
+            f"A letra {letter} da Solução não existe entre as alternativas desta questão."
+        )
+    if marked and letter and letter not in marked:
+        marked_label = ", ".join(marked)
+        raise ValueError(
+            f"A alternativa marcada com [CORRETA] ({marked_label}) não confere "
+            f"com a letra da Solução ({letter})."
+        )
+    if not marked and letter:
+        for opt in options:
+            opt["isCorrect"] = str(opt.get("id") or "").upper() == letter
+    return options
+
+
+def _canonical_import_type(raw_type: Any) -> str:
+    if raw_type in (None, "") or not str(raw_type).strip():
+        return QUESTION_TYPE_MULTIPLE_CHOICE
+    canonical = canonical_ler_question_type(raw_type)
+    if canonical is None:
+        raise ValueError(INVALID_TYPE_MESSAGE)
+    return canonical
+
+
 def _payload(block: Dict[str, Any], defaults: Dict[str, Any]) -> Dict[str, Any]:
     meta = block.get("meta") or {}
-    question_type = meta.get("type") or "multipleChoice"
+    question_type = _canonical_import_type(meta.get("type"))
     subject_id = _resolve_subject(meta, defaults)
     grade_id = _resolve_grade(meta, defaults)
     enunciado = block.get("enunciado") or {}
@@ -207,43 +334,71 @@ def _payload(block: Dict[str, Any], defaults: Dict[str, Any]) -> Dict[str, Any]:
         "title": meta.get("title"),
         "secondStatement": meta.get("secondStatement"),
         "difficulty": meta.get("difficulty"),
-        "value": meta.get("value"),
+        "value": _normalize_import_value(meta.get("value")),
         "skills": meta.get("skill"),
         "dictationMarks": marks,
     }
 
-    canonical = str(question_type).strip().lower().replace(" ", "_")
     options = block.get("options") or []
-    if marks and marks.get("options") and canonical not in ("dictation", "ditado"):
-        available = [chr(65 + i) for i in range(min(len(options), 8))]
+    if marks and marks.get("options") and question_type == QUESTION_TYPE_MULTIPLE_CHOICE:
+        available = [
+            str(opt.get("id") or chr(65 + index)).strip().upper()
+            for index, opt in enumerate(options[:8])
+        ]
         invalid = next((letter for letter in marks["options"] if letter not in available), None)
         if invalid is not None:
             raise ValueError(f"dictationMarks.options contém alternativa inexistente: {invalid}.")
-    if marks and marks.get("options") and canonical in ("dictation", "ditado"):
+    if marks and marks.get("options") and question_type == QUESTION_TYPE_DICTATION:
         raise ValueError("dictationMarks.options só é permitido em multipleChoice.")
 
-    if canonical in ("dictation", "ditado"):
+    if question_type == QUESTION_TYPE_DICTATION:
         payload["dictatedWord"] = (solution.get("text") or meta.get("dictatedWord") or "").strip() or None
-    elif canonical in ("text_production", "producao_textual", "produção_textual", "bilhete"):
+    elif question_type == QUESTION_TYPE_TEXT_PRODUCTION:
         payload["formattedSolution"] = solution.get("html") or solution.get("text")
     else:
-        payload["options"] = [
-            {
-                "letter": opt.get("letter") or chr(65 + index),
-                "text": "\n".join(opt.get("plain_parts") or []),
-                "formattedText": "".join(opt.get("html_parts") or []),
-                "isCorrect": bool(opt.get("is_correct")),
-            }
+        mapped = [
+            _map_multiple_choice_option(opt, index)
             for index, opt in enumerate(options)
         ]
-        # imagens embutidas nas alternativas já vêm no html
-        for opt, raw in zip(payload["options"], options):
-            images = raw.get("images") or []
-            if images and not opt.get("formattedText"):
-                opt["formattedText"] = "".join(
-                    f'<img src="{img.get("dataUrl")}" />' for img in images if img.get("dataUrl")
-                )
+        payload["options"] = _apply_solution_gabarito(mapped, solution.get("text"))
     return {key: value for key, value in payload.items() if value is not None or key == "dictationMarks"}
+
+
+def _apply_ler_score_metadata(raw: bytes, blocks: List[Dict[str, Any]]) -> None:
+    """
+    O parser compartilhado só reconhece Valor/value. Pontuação é metadado do
+    Afirme Ler: recupera o valor no DOCX e tira o erro de campo desconhecido.
+    """
+    from docx import Document
+
+    document = Document(io.BytesIO(raw))
+    scores: Dict[int, str] = {}
+    index = 0
+    in_block = False
+    for paragraph in document.paragraphs:
+        plain = (paragraph.text or "").strip()
+        if _SECTION_START_RE.match(plain):
+            index += 1
+            in_block = True
+            continue
+        if not in_block:
+            continue
+        if _SECTION_END_RE.match(plain):
+            in_block = False
+            continue
+        match = _SCORE_META_RE.match(plain)
+        if match and index:
+            scores[index] = (match.group(2) or "").strip()
+
+    for block in blocks:
+        meta = block.setdefault("meta", {})
+        recovered = scores.get(block.get("index"))
+        if recovered and not str(meta.get("value") or "").strip():
+            meta["value"] = recovered
+        errors = list(block.get("parseErrors") or [])
+        block["parseErrors"] = [
+            error for error in errors if not _UNKNOWN_SCORE_META_RE.search(str(error))
+        ]
 
 
 def _read_blocks(file_storage) -> List[Dict[str, Any]]:
@@ -255,7 +410,9 @@ def _read_blocks(file_storage) -> List[Dict[str, Any]]:
         raise ValueError("Arquivo vazio.")
     if len(raw) > MAX_DOCX_BYTES:
         raise ValueError("Arquivo excede o limite de 25 MB.")
-    return parse_questions_docx(io.BytesIO(raw))
+    blocks = parse_questions_docx(io.BytesIO(raw))
+    _apply_ler_score_metadata(raw, blocks)
+    return blocks
 
 
 def prepare(file_storage, defaults: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -365,26 +522,28 @@ def import_questions(
             failed.append({"index": item["index"], "errors": item["errors"]})
             continue
         try:
-            question = QuestionBankService.create_pending(user, item["payload"])
-            created.append({
-                "index": item["index"],
-                "id": question.id,
-                "type": question.question_type,
-                "origin": question.origin,
-                "dictationMarks": question.dictation_marks,
-            })
+            with db.session.begin_nested():
+                question = QuestionBankService.create_pending(user, item["payload"])
+                created.append({
+                    "index": item["index"],
+                    "id": question.id,
+                    "type": question.question_type,
+                    "origin": question.origin,
+                    "dictationMarks": question.dictation_marks,
+                })
         except Exception as exc:  # noqa: BLE001 - agrega falhas por bloco
             failed.append({"index": item["index"], "errors": [str(exc)]})
 
-    if failed and not created:
-        db.session.rollback()
-    else:
+    if created:
         db.session.commit()
+    else:
+        db.session.rollback()
 
     summary = {
         **pack["summary"],
         "created": len(created),
         "failed": len(failed),
+        "total": pack["summary"].get("total", len(pack["items"])),
     }
     return {
         "mode": "commit",

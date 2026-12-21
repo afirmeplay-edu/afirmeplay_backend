@@ -827,62 +827,70 @@ class AggregatedResultsService:
     @staticmethod
     def get_aggregated_pneerq(filters):
         """
-        Obtém indicadores PNEERQ agregados de TODOS os formulários aplicados no escopo.
-        Reaproveita o cache por-formulário (report_type='pneerq') via ResultsCacheService.
+        Indicadores PNEERQ de todos os formulários de aluno do município.
+
+        Conta aluno único (resposta completed mais recente), no mesmo critério de
+        Resultados "Todos (agregado)". Escola, série e turma recortam as respostas.
         """
         try:
-            forms = AggregatedResultsService._find_forms_for_scope(filters)
+            filters = filters or {}
+            # Série/escola/turma do formulário ADAP usam Suporte 1/2/3; o recorte
+            # do aluno (grade/escola/turma) é aplicado em collect_scope_rows.
+            form_scope = {}
+            if filters.get('state'):
+                form_scope['state'] = filters['state']
+            if filters.get('municipio'):
+                form_scope['municipio'] = filters['municipio']
+            forms = AggregatedResultsService._find_forms_for_scope(form_scope or filters)
             if not forms:
                 return {
                     'escopo': AggregatedResultsService._format_scope_info(filters),
                     'formularios': [],
                     'totalFormularios': 0,
                     'totalRespostas': 0,
+                    'totalAlunos': 0,
+                    'totalRespostasBrutas': 0,
                     'pneerqConsolidado': {},
                     'geradoEm': datetime.utcnow().isoformat(),
                     'message': 'Nenhum formulário encontrado para o escopo especificado'
                 }
 
-            all_results = []
-            forms_summary = []
-            total_respostas = 0
-
             from app.socioeconomic_forms.services.pneerq_service import PneerqService
 
-            for form in forms:
-                cached_result = ResultsCacheService.get_result(form.id, 'pneerq', filters)
-                if cached_result:
-                    result = cached_result
-                else:
-                    result = PneerqService.calculate_pneerq_report(
-                        form_id=form.id,
-                        filters=filters
-                    )
-                all_results.append({
-                    'form_id': form.id,
-                    'form_title': form.title,
-                    'form_type': form.form_type,
-                    'result': result
-                })
+            scope = collect_scope_rows(forms, filters)
+            unique_rows = scope['rows_unique']
+            report = PneerqService.calculate_pneerq_report(
+                form_id='all',
+                filters=filters,
+                results=unique_rows,
+            )
 
-                tr = result.get('totalRespostas', 0) or 0
-                total_respostas += tr
+            forms_summary = []
+            for form in forms:
+                tr = scope['per_form_counts'].get(str(form.id), 0) or 0
+                if tr <= 0:
+                    continue
                 forms_summary.append({
                     'formId': form.id,
-                    'formTitle': form.title,
+                    'formTitle': ResultsService.form_display_title(form),
                     'formType': form.form_type,
                     'totalRespostas': tr,
-                    'createdAt': form.created_at.isoformat() if form.created_at else None
+                    'createdAt': form.created_at.isoformat() if form.created_at else None,
                 })
-
-            consolidated = AggregatedResultsService._consolidate_pneerq(all_results)
 
             return {
                 'escopo': AggregatedResultsService._format_scope_info(filters),
                 'formularios': forms_summary,
-                'totalFormularios': len(forms),
-                'totalRespostas': total_respostas,
-                'pneerqConsolidado': consolidated,
+                'totalFormularios': len(forms_summary),
+                'totalRespostas': scope['total_alunos'],
+                'totalAlunos': scope['total_alunos'],
+                'totalRespostasBrutas': scope['total_respostas'],
+                'pneerqConsolidado': {
+                    'gruposRaciais': report.get('gruposRaciais'),
+                    'dashboard': report.get('dashboard'),
+                    'metadados': report.get('metadados'),
+                    'eixos': report.get('eixos'),
+                },
                 'geradoEm': datetime.utcnow().isoformat(),
             }
 

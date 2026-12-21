@@ -202,12 +202,15 @@ class PneerqService:
     def calculate_pneerq_report(
         form_id: str,
         filters: Optional[Dict[str, Any]] = None,
+        results: Optional[List] = None,
     ) -> Dict[str, Any]:
         filters = filters or {}
 
-        # Reutiliza a mesma base de joins e filtros do ResultsService
-        query = ResultsService._build_base_query(form_id, filters)  # pylint: disable=protected-access
-        results = query.all()
+        # Reutiliza a mesma base de joins e filtros do ResultsService.
+        # `results` permite calcular sobre linhas já recortadas (ex.: aluno único no agregado).
+        if results is None:
+            query = ResultsService._build_base_query(form_id, filters)  # pylint: disable=protected-access
+            results = query.all()
 
         # "results" é uma lista de tuplas: (FormResponse, User, Student, School, Grade, Class, City)
         total_respostas = len(results)

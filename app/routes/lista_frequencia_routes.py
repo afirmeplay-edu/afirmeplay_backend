@@ -223,13 +223,16 @@ def _status_estudante_cartao_resposta(student_ids, gabarito_id):
     """
     if not student_ids or not gabarito_id:
         return {}
-    rows = (
+    from app.services.application_cycle_service import scope_answer_sheet_query
+
+    rows = scope_answer_sheet_query(
         AnswerSheetResult.query.filter(
             AnswerSheetResult.gabarito_id == gabarito_id,
             AnswerSheetResult.student_id.in_(student_ids),
-        )
-        .all()
-    )
+        ),
+        AnswerSheetResult,
+        gabarito_id,
+    ).all()
     com_resultado = {str(r.student_id) for r in rows}
     return {sid: ("P" if sid in com_resultado else "A") for sid in student_ids}
 

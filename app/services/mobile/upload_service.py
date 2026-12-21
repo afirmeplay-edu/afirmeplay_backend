@@ -49,10 +49,18 @@ class _BatchCache:
         self.test_versions: Dict[str, Optional[str]] = {}
         self.rebuilds: Dict[str, str] = {}
 
-    def has_link(self, student_id: str, test_id: str, school_id: str) -> bool:
-        key = (str(student_id), str(test_id), str(school_id))
+    def has_link(
+        self,
+        student_id: str,
+        test_id: str,
+        school_id: str,
+        application_id: Optional[str] = None,
+    ) -> bool:
+        key = (str(student_id), str(test_id), str(school_id), str(application_id or ""))
         if key not in self.links:
-            self.links[key] = validate_student_test_link(*key)
+            self.links[key] = validate_student_test_link(
+                student_id, test_id, school_id, application_id
+            )
         return self.links[key]
 
     def test_version(self, test_id: str, test: Test) -> Optional[str]:
@@ -115,9 +123,14 @@ def get_bundle_generation(
     ).first()
 
 
-def validate_student_test_link(student_id: str, test_id: str, school_id: str) -> bool:
+def validate_student_test_link(
+    student_id: str,
+    test_id: str,
+    school_id: str,
+    application_id: Optional[str] = None,
+) -> bool:
     """Mesma regra de vínculo do bundle: aluno em turma da escola que recebeu a prova."""
-    row = (
+    query = (
         db.session.query(ClassTest.id)
         .join(Class, Class.id == ClassTest.class_id)
         .join(Student, Student.class_id == ClassTest.class_id)
@@ -126,9 +139,10 @@ def validate_student_test_link(student_id: str, test_id: str, school_id: str) ->
             Student.id == str(student_id),
             ClassTest.test_id == str(test_id),
         )
-        .first()
     )
-    return row is not None
+    if application_id:
+        query = query.filter(ClassTest.application_id == str(application_id))
+    return query.first() is not None
 
 
 def process_one_submission(
@@ -151,6 +165,7 @@ def process_one_submission(
     device_id = item.get("device_id") or ""
     student_id = item.get("student_id")
     test_id = item.get("test_id")
+    application_id = item.get("application_id")
     test_content_version = item.get("test_content_version")
     sync_bundle_version = item.get("sync_bundle_version")
     answers = item.get("answers") or []
@@ -235,7 +250,30 @@ def process_one_submission(
 
     incoming_test_id = str(test_id)
     remapped_from: Optional[str] = None
-    if not cache.has_link(student_id, test_id, school_id):
+    if not application_id:
+        logging.info(
+            "[mobile/v1/sync/upload] cliente legado sem application_id student_id=%s test_id=%s",
+            student_id,
+            test_id,
+        )
+        try:
+            from app.services.application_cycle_service import (
+                CycleResolutionError,
+                resolve_student_application,
+            )
+
+            cycle, _ct, _ol = resolve_student_application(
+                stu, str(test_id), log_legacy=True
+            )
+            application_id = getattr(cycle, "id", None)
+        except CycleResolutionError as exc:
+            return {
+                "submission_id": str(submission_uuid),
+                "status": "error",
+                "message": exc.message,
+                "code": "APPLICATION_AMBIGUOUS",
+            }
+    if not cache.has_link(student_id, test_id, school_id, application_id):
         remapped = _remap_regular_1ano_to_adap_i(student_id, test_id, school_id, cache)
         if remapped:
             remapped_from = incoming_test_id
@@ -309,9 +347,19 @@ def process_one_submission(
     session_id_created: Optional[str] = None
     try:
         with db.session.begin_nested():
+            from app.services.application_cycle_service import completed_session_for_cycle
+
+            if completed_session_for_cycle(student_id, str(test_id), application_id):
+                return {
+                    "submission_id": str(submission_uuid),
+                    "status": "error",
+                    "message": "Avaliação já concluída neste ciclo",
+                    "code": "ALREADY_COMPLETED",
+                }
             session_row = TestSession(
                 student_id=student_id,
                 test_id=test_id,
+                application_id=application_id,
                 ip_address=None,
                 user_agent="mobile-sync",
             )
@@ -326,11 +374,11 @@ def process_one_submission(
 
             for ans in answers_to_save:
                 qid = ans.get("question_id")
-                existing_answer = StudentAnswer.query.filter_by(
-                    student_id=student_id,
-                    test_id=test_id,
-                    question_id=qid,
-                ).first()
+                from app.services.application_cycle_service import find_answer
+
+                existing_answer = find_answer(
+                    student_id, test_id, qid, application_id
+                )
 
                 if existing_answer:
                     sa = existing_answer
@@ -339,6 +387,7 @@ def process_one_submission(
                     sa = StudentAnswer(
                         student_id=student_id,
                         test_id=test_id,
+                        application_id=application_id,
                         question_id=qid,
                         answer=str(ans.get("answer", "")),
                     )

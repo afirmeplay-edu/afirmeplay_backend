@@ -83,12 +83,24 @@ def _dedupe_by_student_instrument(
     return list(best.values())
 
 
-def _class_ids_for_tests(test_ids: Sequence[str]) -> List[Any]:
+def _class_ids_for_tests(
+    test_ids: Sequence[str],
+    application_ids: Optional[Sequence[str]] = None,
+) -> List[Any]:
     from app.models.classTest import ClassTest
+    from app.services.application_cycle_service import apply_cycle_filter
 
     if not test_ids:
         return []
-    rows = ClassTest.query.filter(ClassTest.test_id.in_(list(test_ids))).all()
+    query = ClassTest.query.filter(ClassTest.test_id.in_(list(test_ids)))
+    query = apply_cycle_filter(
+        query,
+        ClassTest.application_id,
+        application_ids,
+        test_column=ClassTest.test_id,
+        test_ids=test_ids,
+    )
+    rows = query.all()
     return [r.class_id for r in rows if getattr(r, "class_id", None)]
 
 
@@ -100,6 +112,7 @@ def _load_online_universe(
     class_ids: Optional[Iterable[Any]] = None,
     municipio_id: Any = None,
     parear: bool = True,
+    application_ids: Optional[Sequence[str]] = None,
 ):
     from app.services.resultado_universo import carregar_universo_das_provas
 
@@ -110,6 +123,7 @@ def _load_online_universe(
         parear=parear,
         class_ids=class_ids,
         school_ids=school_ids,
+        application_ids=application_ids,
     )
 
 
@@ -124,10 +138,21 @@ def carregar(
     """
     Carrega universo, resultados válidos, indicadores e participação do escopo.
 
-    ``escopo`` aceita: school_id, class_id, serie_id, municipio_id, class_ids, school_ids.
+    ``escopo`` aceita: school_id, class_id, serie_id, municipio_id, class_ids, school_ids,
+    application_id, application_ids, ano, year.
     """
+    from app.services.application_cycle_service import (
+        CycleResolutionError,
+        bind_cycle_ids_into_escopo,
+    )
+
     escopo = dict(escopo or {})
     ids = [str(t) for t in (test_ids or []) if t]
+    try:
+        escopo = bind_cycle_ids_into_escopo(escopo, ids)
+    except CycleResolutionError:
+        raise
+    application_ids = escopo.get("application_ids")
     filtro = (alunos or "todos").strip().lower() or "todos"
     nivel = granularidade_to_hierarchical_target(
         target_level or escopo.get("nivel") or escopo.get("target_level") or "municipio"
@@ -146,7 +171,7 @@ def carregar(
         school_ids = [school_id]
 
     # Sem ClassTest → avaliação não aplicada.
-    applied_class_ids = _class_ids_for_tests(ids)
+    applied_class_ids = _class_ids_for_tests(ids, application_ids)
     if class_ids is not None:
         allow = {str(c) for c in class_ids if c}
         applied_class_ids = [c for c in applied_class_ids if str(c) in allow]
@@ -165,6 +190,7 @@ def carregar(
             class_ids=class_ids or applied_class_ids,
             municipio_id=municipio_id,
             parear=True,
+            application_ids=application_ids,
         )
         results = _dedupe_by_student_instrument(
             results, instrument_attr="test_id", ts_attr="calculated_at"

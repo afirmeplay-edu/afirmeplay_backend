@@ -2526,14 +2526,22 @@ def download_gabarito(gabarito_id):
             object_name = gen_row.minio_object_name
             bucket_name = gen_row.minio_bucket or minio.BUCKETS['ANSWER_SHEETS']
         else:
-            if not gabarito.minio_object_name:
+            from app.services.application_cycle_service import resolve_answer_sheet_application
+
+            sheet = resolve_answer_sheet_application(gabarito_id)
+            cycle_object = getattr(sheet, "minio_object_name", None) if sheet is not None else None
+            if cycle_object:
+                object_name = cycle_object
+                bucket_name = sheet.minio_bucket or bucket_name
+            elif not gabarito.minio_object_name:
                 return jsonify({
                     "error": "ZIP de cartões ainda não foi gerado",
                     "message": "Use a rota POST /answer-sheets/generate para gerar os cartões primeiro. Após a geração (verifique status via polling), o ZIP estará disponível para download.",
                     "gabarito_id": gabarito_id,
                     "status": "not_generated"
                 }), 400
-            object_name = gabarito.minio_object_name
+            else:
+                object_name = gabarito.minio_object_name
         
         try:
             zip_data = minio.download_file(bucket_name=bucket_name, object_name=object_name)
@@ -3289,6 +3297,50 @@ def patch_gabarito_correct_answers(gabarito_id: str):
         return jsonify({"error": "Erro ao editar gabarito"}), 500
 
 
+@bp.route('/gabaritos/<string:gabarito_id>/applications/<string:application_id>', methods=['DELETE'])
+@jwt_required()
+@role_required("admin", "professor", "coordenador", "diretor", "tecadm")
+@requires_city_context
+def delete_gabarito_application(gabarito_id, application_id):
+    """Exclui somente um ciclo do gabarito. Preserva o instrumento e os demais anos."""
+    from app.models.answerSheetApplication import AnswerSheetApplication
+    from app.models.answerSheetIdentityCode import AnswerSheetIdentityCode
+    from app.models.answerSheetReportAggregate import AnswerSheetReportAggregate
+
+    gabarito = AnswerSheetGabarito.query.get(gabarito_id)
+    if not gabarito:
+        return jsonify({"error": "Gabarito não encontrado"}), 404
+    user = get_current_user_from_token()
+    if not user or not _user_can_edit_gabarito(user, gabarito):
+        return jsonify({"error": "Você não tem permissão para excluir esta aplicação"}), 403
+    application = AnswerSheetApplication.query.get(application_id)
+    if not application or str(application.gabarito_id) != str(gabarito_id):
+        return jsonify({"error": "Aplicação não encontrada"}), 404
+    try:
+        deleted_results = AnswerSheetResult.query.filter_by(application_id=application.id).delete(
+            synchronize_session=False
+        )
+        AnswerSheetReportAggregate.query.filter_by(application_id=application.id).delete(
+            synchronize_session=False
+        )
+        if hasattr(AnswerSheetIdentityCode, "answer_sheet_application_id"):
+            AnswerSheetIdentityCode.query.filter_by(
+                answer_sheet_application_id=application.id
+            ).delete(synchronize_session=False)
+        db.session.delete(application)
+        db.session.commit()
+        return jsonify({
+            "message": "Aplicação do gabarito excluída",
+            "gabarito_id": gabarito_id,
+            "application_id": application_id,
+            "deleted_results": deleted_results,
+        }), 200
+    except Exception as exc:
+        db.session.rollback()
+        logging.error("Erro ao excluir aplicação do gabarito: %s", exc, exc_info=True)
+        return jsonify({"error": "Erro ao excluir aplicação do gabarito"}), 500
+
+
 @bp.route('/<string:gabarito_id>', methods=['DELETE'])  # Rota alternativa para compatibilidade
 @jwt_required()
 @role_required("admin", "professor", "coordenador", "diretor", "tecadm")
@@ -3313,7 +3365,15 @@ def delete_gabarito(gabarito_id):
         if not _user_can_edit_gabarito(user, gabarito):
             return jsonify({"error": "Você não tem permissão para excluir este gabarito"}), 403
         
-        # Excluir resultados relacionados primeiro
+        confirm = (request.args.get("confirm") or "").strip().lower()
+        body = request.get_json(silent=True) or {}
+        if confirm not in {"true", "1", "yes"} and str(body.get("confirm", "")).lower() not in {"true", "1", "yes"}:
+            return jsonify({
+                "error": "Exclusão completa do gabarito exige confirmação explícita (confirm=true).",
+                "requires_confirmation": True,
+            }), 400
+
+        # Excluir resultados de todos os ciclos do instrumento
         results_deleted = AnswerSheetResult.query.filter_by(gabarito_id=gabarito_id).delete()
         if results_deleted > 0:
             logging.info(f"Excluídos {results_deleted} resultados relacionados ao gabarito {gabarito_id}")
@@ -3322,6 +3382,12 @@ def delete_gabarito(gabarito_id):
         db.session.delete(gabarito)
         db.session.commit()
         
+        from app.models.answerSheetApplication import AnswerSheetApplication
+
+        AnswerSheetApplication.query.filter_by(gabarito_id=str(gabarito_id)).delete(
+            synchronize_session=False
+        )
+
         logging.info(f"Gabarito {gabarito_id} excluído por usuário {user['id']}")
         
         return jsonify({
@@ -3645,6 +3711,13 @@ def bulk_delete_gabaritos():
         deleted_ids = [str(g.id) for g in gabaritos_to_delete]
         not_found_ids = [gid for gid in gabarito_ids if gid not in deleted_ids]
         
+        confirm = str((data or {}).get("confirm", "")).lower()
+        if confirm not in {"true", "1", "yes"}:
+            return jsonify({
+                "error": "Exclusão completa de gabaritos exige confirmação explícita (confirm=true).",
+                "requires_confirmation": True,
+            }), 400
+
         # Excluir resultados relacionados primeiro
         total_results_deleted = 0
         for gabarito in gabaritos_to_delete:
@@ -4129,9 +4202,15 @@ def _school_ids_com_correcao_cartao_no_periodo(
     stu = [s.id for s in Student.query.filter(Student.class_id.in_(class_ids)).all()]
     if not stu:
         return set()
-    _rq = AnswerSheetResult.query.filter(
-        AnswerSheetResult.gabarito_id == gabarito_id,
-        AnswerSheetResult.student_id.in_(stu),
+    from app.services.application_cycle_service import scope_answer_sheet_query
+
+    _rq = scope_answer_sheet_query(
+        AnswerSheetResult.query.filter(
+            AnswerSheetResult.gabarito_id == gabarito_id,
+            AnswerSheetResult.student_id.in_(stu),
+        ),
+        AnswerSheetResult,
+        gabarito_id,
     )
     _rq = _apply_answer_sheet_result_period_filter(
         _rq, periodo_bounds, apenas_busca_gabarito=True
@@ -4235,7 +4314,14 @@ def _determinar_escopo_busca_cartao(
                 if not (created_by_ok or vinculado_ok):
                     return None
             # Turmas que têm pelo menos um resultado deste gabarito (todos os meses de correção)
-            _rq = AnswerSheetResult.query.filter_by(gabarito_id=gabarito_id)
+            from app.models.answerSheetResult import AnswerSheetResult as _ASR
+            from app.services.application_cycle_service import scope_answer_sheet_query
+
+            _rq = scope_answer_sheet_query(
+                _ASR.query.filter_by(gabarito_id=gabarito_id),
+                _ASR,
+                gabarito_id,
+            )
             results = _rq.all()
             student_ids = list({r.student_id for r in results})
             if not student_ids:
@@ -4410,7 +4496,13 @@ def _obter_class_ids_com_resultado_cartao(gabarito_id, escopo, periodo_bounds=No
     """Retorna class_ids no escopo que têm pelo menos um resultado do gabarito."""
     if not gabarito_id:
         return []
-    _rq = AnswerSheetResult.query.filter_by(gabarito_id=gabarito_id)
+    from app.services.application_cycle_service import scope_answer_sheet_query
+
+    _rq = scope_answer_sheet_query(
+        AnswerSheetResult.query.filter_by(gabarito_id=gabarito_id),
+        AnswerSheetResult,
+        gabarito_id,
+    )
     _rq = _apply_answer_sheet_result_period_filter(_rq, periodo_bounds)
     results = _rq.all()
     student_ids = list({r.student_id for r in results})
@@ -5006,9 +5098,15 @@ def _complementar_metricas_escola_municipio_cartao(
     sid_list = [a.id for a in alunos]
     results: List[AnswerSheetResult] = []
     if sid_list and gabarito_id:
-        _rq = AnswerSheetResult.query.filter(
-            AnswerSheetResult.gabarito_id == gabarito_id,
-            AnswerSheetResult.student_id.in_(sid_list),
+        from app.services.application_cycle_service import scope_answer_sheet_query
+
+        _rq = scope_answer_sheet_query(
+            AnswerSheetResult.query.filter(
+                AnswerSheetResult.gabarito_id == gabarito_id,
+                AnswerSheetResult.student_id.in_(sid_list),
+            ),
+            AnswerSheetResult,
+            gabarito_id,
         )
         _rq = _apply_answer_sheet_result_period_filter(_rq, periodo_bounds)
         results = _dedupe_answer_sheet_results_latest_per_student(_rq.all())
@@ -6064,7 +6162,13 @@ def _gerar_opcoes_proximos_filtros_cartao(scope_info, nivel_granularidade, user,
             opcoes["gabaritos"] = [{"id": str(g[0]), "titulo": g[1]} for g in gabaritos if g[0] in gabarito_ids_city or not gabarito_ids_city]
 
     if gabarito_id and municipio_id and nivel_granularidade in ["estado", "municipio", "escola"]:
-        _rq = AnswerSheetResult.query.filter_by(gabarito_id=gabarito_id)
+        from app.services.application_cycle_service import scope_answer_sheet_query
+
+        _rq = scope_answer_sheet_query(
+            AnswerSheetResult.query.filter_by(gabarito_id=gabarito_id),
+            AnswerSheetResult,
+            gabarito_id,
+        )
         results = _rq.all()
         student_ids = list({r.student_id for r in results})
         students = Student.query.filter(Student.id.in_(student_ids)).filter(Student.class_id.isnot(None)).all()
@@ -6093,7 +6197,13 @@ def _gerar_opcoes_proximos_filtros_cartao(scope_info, nivel_granularidade, user,
         for s in schools.distinct().all():
             opcoes["escolas"].append({"id": str(s.id), "name": s.name})
     if gabarito_id and scope_info.get('escola') and _is_valid_filter(scope_info.get('escola')):
-        _rq = AnswerSheetResult.query.filter_by(gabarito_id=gabarito_id)
+        from app.services.application_cycle_service import scope_answer_sheet_query
+
+        _rq = scope_answer_sheet_query(
+            AnswerSheetResult.query.filter_by(gabarito_id=gabarito_id),
+            AnswerSheetResult,
+            gabarito_id,
+        )
         results = _rq.all()
         student_ids = list({r.student_id for r in results})
         students = Student.query.filter(Student.id.in_(student_ids)).filter(Student.class_id.isnot(None)).all()
@@ -6101,7 +6211,13 @@ def _gerar_opcoes_proximos_filtros_cartao(scope_info, nivel_granularidade, user,
         grades = Grade.query.join(Class, Class.grade_id == Grade.id).filter(Class.id.in_(class_ids), Class.school_id == scope_info['escola']).with_entities(Grade.id, Grade.name).distinct().all()
         opcoes["series"] = [{"id": str(g[0]), "name": g[1]} for g in grades]
     if gabarito_id and scope_info.get('serie') and _is_valid_filter(scope_info.get('serie')):
-        _rq = AnswerSheetResult.query.filter_by(gabarito_id=gabarito_id)
+        from app.services.application_cycle_service import scope_answer_sheet_query
+
+        _rq = scope_answer_sheet_query(
+            AnswerSheetResult.query.filter_by(gabarito_id=gabarito_id),
+            AnswerSheetResult,
+            gabarito_id,
+        )
         results = _rq.all()
         student_ids = list({r.student_id for r in results})
         students = Student.query.filter(Student.id.in_(student_ids)).filter(Student.class_id.isnot(None)).all()
@@ -6158,7 +6274,9 @@ def _obter_gabaritos_por_municipio_cartao(
     city_state = (city.state or "").strip()
     # Usamos o modelo completo porque o pós-filtro (professor) precisa ler created_by/class_id/school_id
     # e resolver escopo real via gerações/batch/resultados.
-    q = AnswerSheetGabarito.query
+    from app.services.application_cycle_service import apply_gabarito_year_filter
+
+    q = apply_gabarito_year_filter(AnswerSheetGabarito.query)
     conditions = []
     if school_ids_city:
         conditions.append(AnswerSheetGabarito.school_id.in_(school_ids_city))
@@ -6519,6 +6637,10 @@ def _obter_escolas_por_gabarito_cartao(
     gabarito = AnswerSheetGabarito.query.get(gabarito_id)
     if not gabarito:
         return []
+    from app.services.application_cycle_service import gabarito_matches_request_year
+
+    if not gabarito_matches_request_year(str(gabarito.id)):
+        return []
     school_ids_set: Set[str] = set()
     for cid in union_target_class_ids_for_gabarito(gabarito):
         try:
@@ -6582,6 +6704,10 @@ def _obter_series_por_escola_cartao(
         return []
     if permissao.get('scope') != 'all' and str(user.get('city_id')) != str(city.id):
         return []
+    from app.services.application_cycle_service import gabarito_matches_request_year
+
+    if not gabarito_matches_request_year(str(gabarito_id)):
+        return []
     query = Grade.query.with_entities(Grade.id, Grade.name).join(
         Class, Grade.id == Class.grade_id
     ).filter(Class.school_id == escola_id)
@@ -6616,6 +6742,10 @@ def _obter_turmas_por_serie_cartao(
     if not city:
         return []
     if permissao.get('scope') != 'all' and str(user.get('city_id')) != str(city.id):
+        return []
+    from app.services.application_cycle_service import gabarito_matches_request_year
+
+    if not gabarito_matches_request_year(str(gabarito_id)):
         return []
     query = Class.query.with_entities(Class.id, Class.name, Class.shift).filter(
         Class.school_id == escola_id, Class.grade_id == serie_id
@@ -6722,6 +6852,10 @@ def obter_opcoes_filtros_cartao():
 
         return jsonify(response), 200
     except Exception as e:
+        from app.services.application_cycle_service import CycleResolutionError
+
+        if isinstance(e, CycleResolutionError):
+            raise
         logging.error(f"Erro ao obter opções de filtros (cartão resposta): {str(e)}", exc_info=True)
         return jsonify({"error": "Erro ao obter opções de filtros", "details": str(e)}), 500
 
@@ -6761,7 +6895,12 @@ def _obter_escolas_por_municipio_evolucao_cartao(
         .join(AnswerSheetGabarito, AnswerSheetGabarito.id == AnswerSheetResult.gabarito_id)
         .filter(School.city_id == city.id)
     )
-    school_rows = _cartao_resposta_only_gabarito_filter(school_rows).distinct().all()
+    from app.services.application_cycle_service import apply_gabarito_year_filter
+
+    school_rows = apply_gabarito_year_filter(
+        _cartao_resposta_only_gabarito_filter(school_rows),
+        AnswerSheetGabarito.id,
+    ).distinct().all()
 
     if permissao["scope"] == "escola":
         user_role = str(user.get("role") or "").lower()
@@ -6823,7 +6962,12 @@ def _obter_series_por_escola_evolucao_cartao(
         .filter(School.city_id == city.id)
         .filter(School.id == escola_id_str)
     )
-    query_series = _cartao_resposta_only_gabarito_filter(query_series)
+    from app.services.application_cycle_service import apply_gabarito_year_filter
+
+    query_series = apply_gabarito_year_filter(
+        _cartao_resposta_only_gabarito_filter(query_series),
+        AnswerSheetGabarito.id,
+    )
 
     if permissao["scope"] == "escola" and str(user.get("role") or "").lower() == "professor":
         from app.models.teacher import Teacher
@@ -6868,7 +7012,12 @@ def _obter_turmas_por_serie_evolucao_cartao(
         .filter(School.id == escola_id_str)
         .filter(cast(Grade.id, String) == serie_id_str)
     )
-    query_turmas = _cartao_resposta_only_gabarito_filter(query_turmas)
+    from app.services.application_cycle_service import apply_gabarito_year_filter
+
+    query_turmas = apply_gabarito_year_filter(
+        _cartao_resposta_only_gabarito_filter(query_turmas),
+        AnswerSheetGabarito.id,
+    )
 
     if permissao["scope"] == "escola" and str(user.get("role") or "").lower() == "professor":
         from app.models.teacher import Teacher
@@ -6978,6 +7127,9 @@ def _obter_gabaritos_evolucao_cartao(
         .filter(School.city_id == city_id_str)
     )
     query = _cartao_resposta_only_gabarito_filter(query)
+    from app.services.application_cycle_service import apply_gabarito_year_filter
+
+    query = apply_gabarito_year_filter(query, AnswerSheetGabarito.id)
 
     if escola_param.lower() != "all":
         query = query.filter(School.id == str(escola_param))
@@ -7544,7 +7696,13 @@ def _validate_gabaritos_compare_access(user: dict, gabarito_ids: List[str]):
         )
 
     for gid in gabarito_ids:
-        has_results = AnswerSheetResult.query.filter_by(gabarito_id=gid).first()
+        from app.services.application_cycle_service import scope_answer_sheet_query
+
+        has_results = scope_answer_sheet_query(
+            AnswerSheetResult.query.filter_by(gabarito_id=gid),
+            AnswerSheetResult,
+            gid,
+        ).first()
         if not has_results:
             return None, (
                 jsonify({"error": f"Gabarito {gid} não possui resultados calculados"}),
@@ -7863,9 +8021,13 @@ def comparar_gabaritos_aluno_proprio():
         if missing:
             return jsonify({"error": f"Gabaritos não encontrados: {list(missing)}"}), 404
 
-        results_exist = AnswerSheetResult.query.filter(
-            AnswerSheetResult.student_id == student.id,
-            AnswerSheetResult.gabarito_id.in_(gabarito_ids),
+        from app.services.application_cycle_service import scope_answer_sheet_results_for_request
+
+        results_exist = scope_answer_sheet_results_for_request(
+            AnswerSheetResult.query.filter(
+                AnswerSheetResult.student_id == student.id,
+                AnswerSheetResult.gabarito_id.in_(gabarito_ids),
+            )
         ).all()
         completed = {
             r.gabarito_id
@@ -7954,9 +8116,13 @@ def comparar_gabaritos_aluno(student_id):
         if err:
             return err
 
-        results_exist = AnswerSheetResult.query.filter(
-            AnswerSheetResult.student_id == student_obj.id,
-            AnswerSheetResult.gabarito_id.in_(gabarito_ids),
+        from app.services.application_cycle_service import scope_answer_sheet_results_for_request
+
+        results_exist = scope_answer_sheet_results_for_request(
+            AnswerSheetResult.query.filter(
+                AnswerSheetResult.student_id == student_obj.id,
+                AnswerSheetResult.gabarito_id.in_(gabarito_ids),
+            )
         ).all()
         completed = {
             r.gabarito_id

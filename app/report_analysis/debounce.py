@@ -83,9 +83,29 @@ class ReportDebounceService:
     ) -> str:
         """Gera a chave Redis. kind=test (avaliação) ou kind=answer_sheet (cartão-resposta)."""
         prefix = "report_rebuild:as:" if kind == "answer_sheet" else "report_rebuild:"
+        cycle_key = entity_id
+        from app.services.application_cycle_service import (
+            CycleResolutionError,
+            resolve_answer_sheet_application,
+            resolve_report_application_ids,
+        )
+
+        try:
+            if kind == "answer_sheet":
+                app = resolve_answer_sheet_application(entity_id)
+                if app is not None:
+                    cycle_key = app.id
+            else:
+                ids = resolve_report_application_ids([entity_id])
+                if ids:
+                    cycle_key = ids[0]
+        except CycleResolutionError:
+            raise
+        except Exception:
+            cycle_key = entity_id
         if scope_type:
-            return f"{prefix}{entity_id}:{scope_type}:{scope_id or 'all'}"
-        return f"{prefix}{entity_id}"
+            return f"{prefix}{cycle_key}:{scope_type}:{scope_id or 'all'}"
+        return f"{prefix}{cycle_key}"
 
     @classmethod
     def should_trigger_rebuild(

@@ -540,6 +540,9 @@ class MonitoringService:
             .filter(School.city_id == municipio, excluir_olimpiada)
         )
         query_series = MonitoringService._apply_class_test_application_period(query_series, bounds)
+        from app.services.application_cycle_service import apply_class_test_year_filter
+
+        query_series = apply_class_test_year_filter(query_series)
         if scope_school_ids is not None:
             if not scope_school_ids:
                 return []
@@ -567,6 +570,9 @@ class MonitoringService:
             .filter(School.city_id == municipio, excluir_olimpiada)
         )
         scoped_ids = MonitoringService._apply_class_test_application_period(scoped_ids, bounds)
+        from app.services.application_cycle_service import apply_class_test_year_filter
+
+        scoped_ids = apply_class_test_year_filter(scoped_ids)
         if serie_param:
             scoped_ids = scoped_ids.join(Grade, Class.grade_id == Grade.id)
             scoped_ids = scoped_ids.filter(cast(Grade.id, String) == serie_param)
@@ -638,6 +644,9 @@ class MonitoringService:
         nome_param = str(filters.get("nome") or "").strip() or None
         if nome_param:
             q = q.filter(AnswerSheetGabarito.title.ilike(f"%{nome_param}%"))
+        from app.services.application_cycle_service import apply_gabarito_year_filter
+
+        q = apply_gabarito_year_filter(q)
         rows = q.order_by(AnswerSheetGabarito.created_at.desc()).limit(120).all()
         serie_param = MonitoringService._norm_modal_filtro(filters.get("serie_filtro"))
         if serie_param:
@@ -660,6 +669,9 @@ class MonitoringService:
         query = db.session.query(ClassTest.test_id).join(Class, Class.id == ClassTest.class_id)
         query = MonitoringService._apply_geo_scope_to_class_query(query, municipio, "", scope_school_ids)
         query = MonitoringService._apply_class_test_application_period(query, bounds)
+        from app.services.application_cycle_service import apply_class_test_year_filter
+
+        query = apply_class_test_year_filter(query)
         return {row[0] for row in query.distinct().all() if row[0]}
 
     @staticmethod
@@ -673,6 +685,9 @@ class MonitoringService:
         query = db.session.query(ClassTest.test_id).join(Class, Class.id == ClassTest.class_id)
         query = MonitoringService._apply_geo_scope_to_class_query(query, municipio, escola_id, scope_school_ids)
         query = MonitoringService._apply_class_test_application_period(query, bounds)
+        from app.services.application_cycle_service import apply_class_test_year_filter
+
+        query = apply_class_test_year_filter(query)
         return {row[0] for row in query.distinct().all() if row[0]}
 
     @staticmethod
@@ -732,6 +747,9 @@ class MonitoringService:
                 AnswerSheetGabarito.created_at >= bounds[0],
                 AnswerSheetGabarito.created_at <= bounds[1],
             )
+        from app.services.application_cycle_service import apply_gabarito_year_filter
+
+        query = apply_gabarito_year_filter(query)
         return {row.id for row in query.order_by(AnswerSheetGabarito.created_at.desc()).limit(120).all()}
 
     @staticmethod
@@ -768,6 +786,9 @@ class MonitoringService:
             if municipio:
                 query = query.filter(School.city_id == municipio)
             query = MonitoringService._apply_class_test_application_period(query, bounds)
+            from app.services.application_cycle_service import apply_class_test_year_filter
+
+            query = apply_class_test_year_filter(query)
             if scope_school_ids is not None:
                 if not scope_school_ids:
                     return set()
@@ -871,7 +892,17 @@ class MonitoringService:
                     if sid:
                         options[sid] = sname or "Disciplina"
         else:
-            results = AnswerSheetResult.query.filter_by(gabarito_id=source_id).limit(800).all()
+            from app.services.application_cycle_service import scope_answer_sheet_query
+
+            results = (
+                scope_answer_sheet_query(
+                    AnswerSheetResult.query.filter_by(gabarito_id=source_id),
+                    AnswerSheetResult,
+                    source_id,
+                )
+                .limit(800)
+                .all()
+            )
             for result in results:
                 payload = result.proficiency_by_subject
                 if not isinstance(payload, dict):
@@ -933,6 +964,9 @@ class MonitoringService:
                     cast(Class._school_id, String).in_(list(scope_school_ids))
                 )
             grade_query = MonitoringService._apply_class_test_application_period(grade_query, bounds)
+            from app.services.application_cycle_service import apply_class_test_year_filter
+
+            grade_query = apply_class_test_year_filter(grade_query)
             for row in grade_query.distinct().all():
                 if row[0]:
                     grade_ids.add(str(row[0]))

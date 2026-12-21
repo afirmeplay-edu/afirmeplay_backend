@@ -281,8 +281,14 @@ def _filter_target_classes(
 
 
 def _latest_results_by_student(gabarito_id: str) -> Dict[str, AnswerSheetResult]:
+    from app.services.application_cycle_service import scope_answer_sheet_query
+
     rows = (
-        AnswerSheetResult.query.filter_by(gabarito_id=gabarito_id)
+        scope_answer_sheet_query(
+            AnswerSheetResult.query.filter_by(gabarito_id=gabarito_id),
+            AnswerSheetResult,
+            gabarito_id,
+        )
         .order_by(desc(AnswerSheetResult.corrected_at))
         .all()
     )
@@ -519,10 +525,15 @@ def get_manual_entry_form(
 
     assert_user_can_manual_correct(user, gabarito, student)
 
-    existing = AnswerSheetResult.query.filter_by(
-        gabarito_id=gabarito.id,
-        student_id=student_id,
-    ).first()
+    from app.services.application_cycle_service import (
+        find_answer_sheet_result,
+        resolve_answer_sheet_application,
+    )
+
+    sheet_app = resolve_answer_sheet_application(gabarito.id, create_if_missing=True)
+    existing = find_answer_sheet_result(
+        gabarito.id, student_id, getattr(sheet_app, "id", None)
+    )
 
     saved_answers: Dict[str, Any] = {}
     if existing and existing.detected_answers:

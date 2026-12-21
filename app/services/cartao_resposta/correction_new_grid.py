@@ -3490,10 +3490,16 @@ class AnswerSheetCorrectionNewGrid:
         try:
             from app.models.answerSheetResult import AnswerSheetResult
 
-            existing = AnswerSheetResult.query.filter_by(
-                gabarito_id=gabarito_id,
-                student_id=student_id,
-            ).all()
+            from app.services.application_cycle_service import (
+                find_answer_sheet_result,
+                resolve_answer_sheet_application,
+            )
+
+            sheet_app = resolve_answer_sheet_application(str(gabarito_id), create_if_missing=False)
+            existing_row = find_answer_sheet_result(
+                gabarito_id, student_id, getattr(sheet_app, "id", None)
+            )
+            existing = [existing_row] if existing_row else []
             if not existing:
                 return
             for row in existing:
@@ -4985,10 +4991,17 @@ class AnswerSheetCorrectionNewGrid:
             from app.models.answerSheetResult import AnswerSheetResult
             
             # Verificar se já existe resultado
-            existing_result = AnswerSheetResult.query.filter_by(
-                gabarito_id=gabarito_id,
-                student_id=student_id
-            ).first()
+            from app.services.application_cycle_service import (
+                find_answer_sheet_result,
+                resolve_answer_sheet_application,
+            )
+
+            sheet_app = resolve_answer_sheet_application(
+                gabarito_id, create_if_missing=True
+            )
+            existing_result = find_answer_sheet_result(
+                gabarito_id, student_id, getattr(sheet_app, "id", None)
+            )
             
             if existing_result:
                 # Atualizar
@@ -5029,6 +5042,7 @@ class AnswerSheetCorrectionNewGrid:
                 # Criar novo
                 result = AnswerSheetResult(
                     gabarito_id=gabarito_id,
+                    application_id=getattr(sheet_app, "id", None),
                     student_id=student_id,
                     detected_answers=detected_answers,
                     correct_answers=correction.get('correct_answers', 0),

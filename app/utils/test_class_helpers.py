@@ -159,14 +159,17 @@ def resolve_test_classes_from_schools(test) -> List[Dict[str, Any]]:
     return classes_info
 
 
-def class_test_has_responses(test_id: str, class_id) -> bool:
-    """Verifica se há respostas ou resultados para a combinação test + turma."""
+def class_test_has_responses(test_id: str, class_id, application_id: Optional[str] = None) -> bool:
+    """Verifica se há respostas ou resultados para a combinação test + turma + ciclo."""
     class_id_uuid = ensure_uuid(class_id)
     if not class_id_uuid:
         return False
 
+    answers_q = StudentAnswer.query.filter_by(test_id=str(test_id))
+    if application_id:
+        answers_q = answers_q.filter(StudentAnswer.application_id == str(application_id))
     has_answers = (
-        StudentAnswer.query.filter_by(test_id=str(test_id))
+        answers_q
         .join(Student, Student.id == StudentAnswer.student_id)
         .filter(Student.class_id == class_id_uuid)
         .first()
@@ -175,8 +178,11 @@ def class_test_has_responses(test_id: str, class_id) -> bool:
     if has_answers:
         return True
 
+    results_q = EvaluationResult.query.filter_by(test_id=str(test_id))
+    if application_id:
+        results_q = results_q.filter(EvaluationResult.application_id == str(application_id))
     has_results = (
-        EvaluationResult.query.filter_by(test_id=str(test_id))
+        results_q
         .filter(
             db.or_(
                 EvaluationResult.class_id_snapshot == class_id_uuid,
@@ -194,13 +200,33 @@ def class_test_has_responses(test_id: str, class_id) -> bool:
     return has_results
 
 
-def remove_orphaned_class_tests(test_id: str, new_class_ids: List) -> Dict[str, List[str]]:
+def remove_orphaned_class_tests(
+    test_id: str,
+    new_class_ids: List,
+    application_id: Optional[str] = None,
+) -> Dict[str, List[str]]:
     """
     Remove ClassTest de turmas que saíram de test.classes.
     Mantém registros com respostas de alunos e retorna avisos.
+    Só atua no ciclo informado (ou no ciclo do ano corrente), nunca em anos anteriores.
     """
     new_class_ids_set: Set = set(ensure_uuid_list(new_class_ids))
-    class_tests = ClassTest.query.filter_by(test_id=str(test_id)).all()
+    query = ClassTest.query.filter_by(test_id=str(test_id))
+    if application_id:
+        query = query.filter(ClassTest.application_id == str(application_id))
+    else:
+        try:
+            from app.services.application_cycle_service import (
+                get_application_by_test_year,
+                suggested_year,
+            )
+
+            current = get_application_by_test_year(str(test_id), suggested_year())
+            if current:
+                query = query.filter(ClassTest.application_id == current.id)
+        except Exception:
+            logging.exception("Falha ao restringir remoção de ClassTest ao ciclo corrente")
+    class_tests = query.all()
 
     removed = []
     kept_with_responses = []
@@ -208,7 +234,7 @@ def remove_orphaned_class_tests(test_id: str, new_class_ids: List) -> Dict[str, 
     for ct in class_tests:
         if ct.class_id in new_class_ids_set:
             continue
-        if class_test_has_responses(test_id, ct.class_id):
+        if class_test_has_responses(test_id, ct.class_id, getattr(ct, "application_id", None)):
             kept_with_responses.append(str(ct.class_id))
             logging.warning(
                 "ClassTest %s mantido: turma %s possui respostas para test %s",

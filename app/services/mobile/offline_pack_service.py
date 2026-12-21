@@ -1205,7 +1205,20 @@ def redeem_offline_pack_page(
             build_tests_questions_payload(tests_map)
         )
         form_content_versions = build_forms_content_versions(forms_map)
-        links_out = [{"student_id": a, "test_id": b} for a, b in links]
+        links_out = []
+        for a, b in links:
+            item = {"student_id": a, "test_id": b}
+            try:
+                student = Student.query.get(a)
+                from app.services.application_cycle_service import resolve_student_application
+
+                cycle, _ct, _ol = resolve_student_application(student, b) if student else (None, None, None)
+                if cycle is not None:
+                    item["application_id"] = cycle.id
+                    item["year"] = cycle.year
+            except Exception:
+                pass
+            links_out.append(item)
         gabarito_links_out = [{"student_id": a, "gabarito_id": b} for a, b in gabarito_links]
         student_form_links_out = [{"student_id": a, "form_id": b} for a, b in student_form_links]
         user_form_links_out = [{"user_id": a, "form_id": b} for a, b in user_form_links]

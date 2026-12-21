@@ -27,6 +27,7 @@ Uso:
 from __future__ import annotations
 
 import argparse
+import os
 import json
 import logging
 import sys
@@ -223,9 +224,34 @@ def _recalculate_gabarito(
         raise ValueError("Gabarito sem respostas válidas.")
     gabarito_dict = {k: (str(v).upper() if v else "") for k, v in correct_map.items()}
 
-    results = AnswerSheetResult.query.filter_by(gabarito_id=gabarito_id).all()
+    query = AnswerSheetResult.query.filter_by(gabarito_id=gabarito_id)
+    application_id = os.environ.get("APPLICATION_ID")
+    year = os.environ.get("APPLICATION_YEAR")
+    if application_id:
+        query = query.filter(AnswerSheetResult.application_id == str(application_id))
+    elif year:
+        from app.models.answerSheetApplication import AnswerSheetApplication
+
+        apps = AnswerSheetApplication.query.filter_by(
+            gabarito_id=str(gabarito_id), year=int(year)
+        ).all()
+        if not apps:
+            raise ValueError("Nenhuma aplicação de cartão encontrada para o ano informado.")
+        query = query.filter(AnswerSheetResult.application_id.in_([a.id for a in apps]))
+    else:
+        from app.models.answerSheetApplication import AnswerSheetApplication
+
+        years = {
+            row.year
+            for row in AnswerSheetApplication.query.filter_by(gabarito_id=str(gabarito_id)).all()
+        }
+        if len(years) > 1:
+            raise ValueError(
+                "O gabarito possui mais de um ciclo. Informe APPLICATION_YEAR ou APPLICATION_ID."
+            )
+    results = query.all()
     if not results:
-        raise ValueError("Nenhum resultado encontrado para o gabarito informado.")
+        raise ValueError("Nenhum resultado encontrado para o ciclo informado.")
 
     schema = city_id_to_schema_name(city_id)
     backup_rows = [_to_backup_row(r) for r in results]

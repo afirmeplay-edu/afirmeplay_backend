@@ -28,11 +28,34 @@ import dateutil.parser
 bp = Blueprint('student_answer', __name__, url_prefix='/student-answers')
 
 
+def _session_application_id(session):
+    return getattr(session, "application_id", None)
+
+
+def _answers_for_session(session):
+    from app.services.application_cycle_service import answers_query
+
+    return answers_query(
+        session.student_id,
+        session.test_id,
+        _session_application_id(session),
+    ).all()
+
+
+def _find_session_answer(session, question_id):
+    from app.services.application_cycle_service import find_answer
+
+    return find_answer(
+        session.student_id,
+        session.test_id,
+        question_id,
+        _session_application_id(session),
+    )
+
+
 def _expired_session_response(session, test_id):
     """Monta o corpo da resposta 410 (sessão expirada) incluindo sempre as respostas salvas."""
-    sid = getattr(session, 'student_id', None) or session.student_id
-    tid = getattr(session, 'test_id', None) or session.test_id
-    answers_exp = StudentAnswer.query.filter_by(student_id=sid, test_id=tid).all()
+    answers_exp = _answers_for_session(session)
     answers_data = [
         {
             'question_id': a.question_id,
@@ -431,10 +454,7 @@ def submit_answers():
             if answers_schema != session_schema:
                 set_search_path(answers_schema)
             try:
-                answers_saved = StudentAnswer.query.filter_by(
-                    student_id=session.student_id,
-                    test_id=session.test_id
-                ).all()
+                answers_saved = _answers_for_session(session)
             finally:
                 if answers_schema != session_schema:
                     set_search_path(session_schema)
@@ -544,11 +564,7 @@ def submit_answers():
                     continue
                 
                 # Verificar se já existe resposta para esta questão nesta sessão
-                existing_answer = StudentAnswer.query.filter_by(
-                    student_id=_student_id_v,
-                    test_id=_test_id_v,
-                    question_id=question_id
-                ).first()
+                existing_answer = _find_session_answer(session, question_id)
                 
                 if existing_answer:
                     # Atualizar resposta existente
@@ -560,6 +576,7 @@ def submit_answers():
                     student_answer = StudentAnswer(
                         student_id=_student_id_v,
                         test_id=_test_id_v,
+                        application_id=_session_application_id(session),
                         question_id=question_id,
                         answer=str(answer)
                     )
@@ -770,6 +787,7 @@ def save_partial_answers():
         _status = session.status
         _started_at = session.started_at
         _time_limit_minutes = session.time_limit_minutes
+        _application_id = getattr(session, "application_id", None)
 
         # Validar que o aluno autenticado é o dono da sessão (evita salvar em sessão de outro)
         if str(current_student.id) != str(_student_id):
@@ -844,10 +862,8 @@ def save_partial_answers():
                 if tenant_schema and tenant_schema != "public":
                     path_for_answers = tenant_schema
             set_search_path(path_for_answers)
-            answers_saved = StudentAnswer.query.filter_by(
-                student_id=_student_id,
-                test_id=_test_id
-            ).all()
+            from app.services.application_cycle_service import answers_query
+            answers_saved = answers_query(_student_id, _test_id, _application_id).all()
             body = {
                 'session_id': _sid,
                 'test_id': str(_test_id),
@@ -982,11 +998,10 @@ def save_partial_answers():
                 logging.warning(f"Questão {question_id} não encontrada no teste {_test_id}")
                 continue
             
-            existing_answer = StudentAnswer.query.filter_by(
-                student_id=_student_id,
-                test_id=_test_id,
-                question_id=question_id
-            ).first()
+            from app.services.application_cycle_service import find_answer
+            existing_answer = find_answer(
+                _student_id, _test_id, question_id, _application_id
+            )
             
             if existing_answer:
                 existing_answer.answer = str(answer)
@@ -996,6 +1011,7 @@ def save_partial_answers():
                 student_answer = StudentAnswer(
                     student_id=_student_id,
                     test_id=_test_id,
+                    application_id=_application_id,
                     question_id=question_id,
                     answer=str(answer)
                 )
@@ -1198,10 +1214,7 @@ def get_active_session_with_answers(test_id):
             if last_session:
                 answers_last = []
                 try:
-                    answers_last = StudentAnswer.query.filter_by(
-                        student_id=student.id,
-                        test_id=test_id
-                    ).all()
+                    answers_last = _answers_for_session(last_session)
                 except Exception as e:
                     err = str(e).lower()
                     if 'student_answers' in err and ('does not exist' in err or 'undefinedtable' in err):
@@ -1212,10 +1225,7 @@ def get_active_session_with_answers(test_id):
                             other = "public" if (current != "public" and current) else (tenant_schema or "public")
                             if other and other != current:
                                 set_search_path(other)
-                                answers_last = StudentAnswer.query.filter_by(
-                                    student_id=student.id,
-                                    test_id=test_id
-                                ).all()
+                                answers_last = _answers_for_session(last_session)
                         except Exception:
                             pass
                 answers_data_last = [
@@ -1266,10 +1276,7 @@ def get_active_session_with_answers(test_id):
 
         answers = []
         try:
-            answers = StudentAnswer.query.filter_by(
-                student_id=session.student_id,
-                test_id=session.test_id
-            ).all()
+            answers = _answers_for_session(session)
         except Exception as e:
             err = str(e).lower()
             if 'student_answers' in err and ('does not exist' in err or 'undefinedtable' in err):
@@ -1280,10 +1287,7 @@ def get_active_session_with_answers(test_id):
                     other = "public" if (current != "public" and current) else (tenant_schema or "public")
                     if other and other != current:
                         set_search_path(other)
-                        answers = StudentAnswer.query.filter_by(
-                            student_id=session.student_id,
-                            test_id=session.test_id
-                        ).all()
+                        answers = _answers_for_session(session)
                 except Exception:
                     pass
             else:
@@ -1297,10 +1301,7 @@ def get_active_session_with_answers(test_id):
                     tenant_schema = (ctx.schema if (ctx and ctx.has_tenant_context) else None) or None
                     if tenant_schema and tenant_schema != "public":
                         set_search_path(tenant_schema)
-                        answers = StudentAnswer.query.filter_by(
-                            student_id=session.student_id,
-                            test_id=session.test_id
-                        ).all()
+                        answers = _answers_for_session(session)
             except Exception:
                 pass
         answers_data = [
@@ -1489,10 +1490,7 @@ def get_student_test_status(test_id):
             }), 200
         
         # Verificar se há respostas salvas
-        has_answers = StudentAnswer.query.filter_by(
-            student_id=student.id,
-            test_id=test_id
-        ).first() is not None
+        has_answers = bool(_answers_for_session(session))
         
         response = {
             'test_id': test_id,
@@ -1593,10 +1591,7 @@ def get_student_all_tests_status():
             student_test_olimpics_id = o.id if o else None
 
             if session:
-                has_answers = StudentAnswer.query.filter_by(
-                    student_id=student.id,
-                    test_id=tid
-                ).first() is not None
+                has_answers = bool(_answers_for_session(session)) if session else False
                 test_status = {
                     'test_id': tid,
                     'class_test_id': class_test_id,
@@ -1664,10 +1659,7 @@ def get_session_answers(session_id):
             return jsonify({'error': 'Você não tem permissão para acessar as respostas desta sessão'}), 403
         
         # Buscar respostas
-        answers = StudentAnswer.query.filter_by(
-            student_id=session.student_id,
-            test_id=session.test_id
-        ).all()
+        answers = _answers_for_session(session)
         
         answers_data = []
         for answer in answers:
@@ -1815,25 +1807,29 @@ def can_student_start_test(test_id):
         # Turma (ClassTest) e/ou olimpíada (StudentTestOlimpics)
         # Ambos funcionam simultaneamente - não há exclusão mútua
         from sqlalchemy.exc import SQLAlchemyError
-        class_test = ClassTest.query.filter_by(
-            class_id=student.class_id,
-            test_id=test_id
-        ).first()
-        olympics = None
+        from app.services.application_cycle_service import (
+            CycleResolutionError,
+            resolve_student_application,
+            session_query_for_cycle,
+        )
+        requested_application_id = request.args.get("application_id")
+        cycle = None
         try:
-            olympics = StudentTestOlimpics.query.filter_by(
-                student_id=student.id,
-                test_id=str(test_id)
-            ).first()
+            cycle, class_test, olympics = resolve_student_application(
+                student,
+                str(test_id),
+                application_id=requested_application_id,
+                log_legacy=not requested_application_id,
+            )
+        except CycleResolutionError as exc:
+            return jsonify(exc.payload), exc.status
         except (SQLAlchemyError, Exception) as e:
-            # Se a tabela não existir, continuar apenas com ClassTest
-            error_str = str(e).lower()
-            if 'student_test_olimpics' in error_str or 'does not exist' in error_str or 'undefinedtable' in error_str:
-                logging.warning(f"Tabela student_test_olimpics não encontrada, continuando apenas com ClassTest: {str(e)}")
-                olympics = None
-            else:
-                logging.warning(f"Erro ao buscar StudentTestOlimpics, continuando apenas com ClassTest: {str(e)}")
-                olympics = None
+            logging.warning(f"Erro ao resolver ciclo em can-start: {str(e)}")
+            class_test = ClassTest.query.filter_by(
+                class_id=student.class_id,
+                test_id=test_id
+            ).first()
+            olympics = None
 
         # Priorizar StudentTestOlimpics se ambos existirem (mais específico para o aluno)
         # Ambos funcionam simultaneamente - não há exclusão mútua
@@ -1864,10 +1860,13 @@ def can_student_start_test(test_id):
         can_start = False
         reason = "Verificando disponibilidade..."
 
-        session = TestSession.query.filter_by(
-            student_id=student.id,
-            test_id=test_id
-        ).first()
+        session = (
+            session_query_for_cycle(
+                student.id, str(test_id), getattr(cycle, "id", None)
+            )
+            .order_by(TestSession.created_at.desc())
+            .first()
+        )
 
         has_completed = False
         if session:
@@ -2026,10 +2025,7 @@ def debug_session_status(session_id):
         # Ambos funcionam simultaneamente - não há exclusão mútua
         app_record = olympics if olympics else class_test
 
-        answers = StudentAnswer.query.filter_by(
-            student_id=session.student_id,
-            test_id=session.test_id
-        ).all()
+        answers = _answers_for_session(session)
 
         debug_info = {
             'session': {

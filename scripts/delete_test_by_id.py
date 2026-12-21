@@ -35,6 +35,9 @@ STEPS = [
 
 
 def main():
+    if "--confirm-full-delete" not in sys.argv:
+        print("Exclusão completa exige --confirm-full-delete. Para apagar só um ciclo, use a API DELETE /test/<id>/applications/<application_id>.")
+        sys.exit(2)
     database_url = Config.SQLALCHEMY_DATABASE_URI
     if not database_url:
         print("ERRO: DATABASE_URL não configurada.")

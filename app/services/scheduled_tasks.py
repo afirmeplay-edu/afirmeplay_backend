@@ -160,11 +160,30 @@ def check_expired_evaluations(app=None):
                                         f"Data expiração: {expiration_dt}, Data atual: {current_time}"
                                     )
 
-                                    # Expirar todas as sessões ativas desta avaliação
-                                    active_sessions = TestSession.query.filter_by(
-                                        test_id=class_test.test_id,
-                                        status='em_andamento'
-                                    ).all()
+                                    # Expirar só as sessões em andamento desta turma e deste ciclo
+                                    from app.models.student import Student
+
+                                    student_ids = [
+                                        row.id
+                                        for row in Student.query.filter_by(
+                                            class_id=class_test.class_id
+                                        ).all()
+                                    ]
+                                    sessions_q = TestSession.query.filter(
+                                        TestSession.test_id == class_test.test_id,
+                                        TestSession.status == 'em_andamento',
+                                    )
+                                    if student_ids:
+                                        sessions_q = sessions_q.filter(
+                                            TestSession.student_id.in_(student_ids)
+                                        )
+                                    else:
+                                        sessions_q = sessions_q.filter(False)
+                                    if getattr(class_test, "application_id", None):
+                                        sessions_q = sessions_q.filter(
+                                            TestSession.application_id == class_test.application_id
+                                        )
+                                    active_sessions = sessions_q.all()
 
                                     for session in active_sessions:
                                         session.status = 'expirada'

@@ -216,7 +216,13 @@ def _subject_list_answer_sheet(gab: AnswerSheetGabarito) -> List[Dict[str, Any]]
     if subjects:
         return subjects
     # Fallback: deduzir de algum resultado
-    sample = AnswerSheetResult.query.filter_by(gabarito_id=gab.id).first()
+    from app.services.application_cycle_service import scope_answer_sheet_query
+
+    sample = scope_answer_sheet_query(
+        AnswerSheetResult.query.filter_by(gabarito_id=gab.id),
+        AnswerSheetResult,
+        gab.id,
+    ).first()
     pbs = (sample.proficiency_by_subject if sample else None) or {}
     if isinstance(pbs, dict):
         for sid, data in pbs.items():
@@ -552,9 +558,15 @@ def _load_eval_results_answer_sheet(
 ) -> Dict[str, AnswerSheetResult]:
     if not student_ids:
         return {}
-    rows = AnswerSheetResult.query.filter(
-        AnswerSheetResult.gabarito_id == str(gabarito_id),
-        AnswerSheetResult.student_id.in_(student_ids),
+    from app.services.application_cycle_service import scope_answer_sheet_query
+
+    rows = scope_answer_sheet_query(
+        AnswerSheetResult.query.filter(
+            AnswerSheetResult.gabarito_id == str(gabarito_id),
+            AnswerSheetResult.student_id.in_(student_ids),
+        ),
+        AnswerSheetResult,
+        gabarito_id,
     ).all()
     best: Dict[str, AnswerSheetResult] = {}
     for row in rows:

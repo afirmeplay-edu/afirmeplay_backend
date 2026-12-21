@@ -819,9 +819,15 @@ class SubjectiveEvaluationService:
 
         finalized_students = set()
         if subjective_test.shadow_test_id and student_ids:
-            for er in EvaluationResult.query.filter(
-                EvaluationResult.test_id == subjective_test.shadow_test_id,
-                EvaluationResult.student_id.in_(student_ids),
+            from app.services.application_cycle_service import cycle_filter_from_request
+
+            for er in cycle_filter_from_request(
+                EvaluationResult.query.filter(
+                    EvaluationResult.test_id == subjective_test.shadow_test_id,
+                    EvaluationResult.student_id.in_(student_ids),
+                ),
+                EvaluationResult,
+                [str(subjective_test.shadow_test_id)],
             ).all():
                 finalized_students.add(str(er.student_id))
 
@@ -1010,14 +1016,27 @@ class SubjectiveEvaluationService:
             shadow.schools = subjective_test.schools
             shadow.classes = [str(class_id) for class_id in target_class_ids]
 
-        existing = ClassTest.query.filter_by(test_id=subjective_test.shadow_test_id).all()
+        from app.services.application_cycle_service import (
+            get_or_create_test_application,
+            suggested_year,
+        )
+
+        reference_date = subjective_test.application_date or datetime.utcnow().date()
+        cycle_year = int(getattr(reference_date, "year", None) or suggested_year())
+        cycle, _created = get_or_create_test_application(
+            str(subjective_test.shadow_test_id), cycle_year
+        )
+
+        existing = ClassTest.query.filter_by(
+            test_id=subjective_test.shadow_test_id,
+            application_id=cycle.id,
+        ).all()
         existing_by_class = {ct.class_id: ct for ct in existing}
 
         for class_id, class_test in existing_by_class.items():
             if class_id not in target_class_ids:
                 db.session.delete(class_test)
 
-        reference_date = subjective_test.application_date or datetime.utcnow().date()
         application_iso = datetime.combine(reference_date, datetime.min.time()).isoformat()
 
         for class_id in target_class_ids:
@@ -1026,6 +1045,7 @@ class SubjectiveEvaluationService:
             db.session.add(ClassTest(
                 class_id=class_id,
                 test_id=subjective_test.shadow_test_id,
+                application_id=cycle.id,
                 status='agendada',
                 application=application_iso,
                 expiration=application_iso,
@@ -1282,9 +1302,15 @@ class SubjectiveEvaluationService:
 
         evaluation_by_student: Dict[str, Dict[str, Any]] = {}
         if subjective_test.shadow_test_id and student_ids:
-            for er in EvaluationResult.query.filter(
-                EvaluationResult.test_id == subjective_test.shadow_test_id,
-                EvaluationResult.student_id.in_(student_ids),
+            from app.services.application_cycle_service import cycle_filter_from_request
+
+            for er in cycle_filter_from_request(
+                EvaluationResult.query.filter(
+                    EvaluationResult.test_id == subjective_test.shadow_test_id,
+                    EvaluationResult.student_id.in_(student_ids),
+                ),
+                EvaluationResult,
+                [str(subjective_test.shadow_test_id)],
             ).all():
                 evaluation_by_student[str(er.student_id)] = {
                     "score_percentage": er.score_percentage,
@@ -2365,6 +2391,29 @@ class SubjectiveEvaluationService:
             allowed_class_ids = set(ensure_uuid_list(get_teacher_classes(user['id']) or []))
 
         corrected_tests = SubjectiveEvaluationService._corrected_subjective_tests()
+        from app.services.application_cycle_service import (
+            class_test_matches_year,
+            request_filter_year,
+        )
+
+        filter_year = request_filter_year()
+        if filter_year is not None:
+            kept = []
+            for test in corrected_tests:
+                shadow_id = getattr(test, "shadow_test_id", None)
+                class_tests = (
+                    ClassTest.query.filter_by(test_id=str(shadow_id)).all()
+                    if shadow_id
+                    else []
+                )
+                if class_tests:
+                    if any(class_test_matches_year(ct, filter_year) for ct in class_tests):
+                        kept.append(test)
+                    continue
+                application_date = getattr(test, "application_date", None)
+                if application_date is not None and int(application_date.year) == int(filter_year):
+                    kept.append(test)
+            corrected_tests = kept
 
         # Para cada avaliação corrigida: turmas do escopo ∩ turmas com lançamento ∩ permissão.
         test_contexts = []

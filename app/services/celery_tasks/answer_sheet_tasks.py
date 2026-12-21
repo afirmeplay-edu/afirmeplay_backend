@@ -31,6 +31,33 @@ from app.utils.tenant_middleware import city_id_to_schema_name, set_search_path
 
 logger = logging.getLogger(__name__)
 
+
+def _answer_sheet_zip_object_name(gabarito_id: str) -> str:
+    try:
+        from app.services.application_cycle_service import resolve_answer_sheet_application
+
+        sheet = resolve_answer_sheet_application(str(gabarito_id), create_if_missing=True)
+        if sheet is not None:
+            return f"gabaritos/{gabarito_id}/{sheet.id}/cartoes.zip"
+    except Exception:
+        logger.exception("Falha ao resolver ciclo do ZIP do gabarito %s", gabarito_id)
+    return f"gabaritos/{gabarito_id}/cartoes.zip"
+
+
+def _store_answer_sheet_zip_on_cycle(gabarito_id, minio_url, object_name, bucket) -> None:
+    try:
+        from app.services.application_cycle_service import resolve_answer_sheet_application
+
+        sheet = resolve_answer_sheet_application(str(gabarito_id), create_if_missing=True)
+        if sheet is None:
+            return
+        sheet.minio_url = minio_url
+        sheet.minio_object_name = object_name
+        sheet.minio_bucket = bucket
+        sheet.zip_generated_at = datetime.utcnow()
+    except Exception:
+        logger.exception("Falha ao gravar ZIP no ciclo do gabarito %s", gabarito_id)
+
 NO_STUDENTS_ERROR = "Não há alunos na(s) turma(s) selecionada(s)"
 NO_STUDENTS_ERROR_CODE = "no_students"
 
@@ -360,7 +387,7 @@ def upload_answer_sheets_zip_async(
         minio = MinIOService()
         upload_result = minio.upload_from_path(
             bucket_name=minio.BUCKETS['ANSWER_SHEETS'],
-            object_name=f"gabaritos/{gabarito_id}/cartoes.zip",
+            object_name=_answer_sheet_zip_object_name(gabarito_id),
             file_path=zip_path
         )
         
@@ -379,6 +406,9 @@ def upload_answer_sheets_zip_async(
                 gabarito.minio_object_name = minio_object_name
                 gabarito.minio_bucket = minio_bucket
                 gabarito.zip_generated_at = datetime.utcnow()
+                _store_answer_sheet_zip_on_cycle(
+                    gabarito_id, minio_url, minio_object_name, minio_bucket
+                )
                 db.session.commit()
                 logger.info(f"[CELERY-UPLOAD] ✅ Gabarito atualizado com URL do MinIO")
             
@@ -1178,7 +1208,7 @@ def generate_answer_sheets_batch_async(
             if batch_id:
                 object_name = f"gabaritos/batch/{batch_id}/cartoes.zip"
             else:
-                object_name = f"gabaritos/{gabarito_ids[0]}/cartoes.zip"
+                object_name = _answer_sheet_zip_object_name(gabarito_ids[0])
             
             # Usar upload_from_path para não carregar ZIP inteiro em memória
             upload_result = minio.upload_from_path(

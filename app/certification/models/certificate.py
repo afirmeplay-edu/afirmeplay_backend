@@ -19,7 +19,9 @@ class CertificateStatusEnum(Enum):
 class Certificate(db.Model):
     __tablename__ = 'certificates'
     __table_args__ = (
-        db.UniqueConstraint('student_id', 'evaluation_id', name='uq_certificate_student_evaluation'),
+        db.UniqueConstraint(
+            'student_id', 'application_id', name='uq_certificate_student_application'
+        ),
         {"schema": "tenant"},
     )
 
@@ -27,6 +29,9 @@ class Certificate(db.Model):
     student_id = db.Column(db.String, db.ForeignKey(Student.__table__.c.id), nullable=False)
     student_name = db.Column(db.String(200), nullable=False)  # Cache do nome
     evaluation_id = db.Column(db.String, db.ForeignKey(Test.__table__.c.id), nullable=False)
+    application_id = db.Column(
+        db.String, db.ForeignKey('tenant.test_applications.id'), nullable=True, index=True
+    )
     evaluation_title = db.Column(db.String(200), nullable=False)  # Cache do título
     grade = db.Column(db.Float, nullable=False)
     template_id = db.Column(db.String, db.ForeignKey(CertificateTemplate.__table__.c.id), nullable=False)

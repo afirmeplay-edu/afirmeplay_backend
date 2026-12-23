@@ -27,8 +27,10 @@ class ReportService:
             dict: Relatório agregado
         """
         try:
+            from app.socioeconomic_forms.services.filter_utils import form_matches_request_year
+
             form = Form.query.get(form_id)
-            if not form:
+            if not form or not form_matches_request_year(form):
                 return None
             
             # Buscar todas as respostas completas
@@ -244,7 +246,9 @@ class ReportService:
             dict: Estatísticas gerais
         """
         try:
-            query = Form.query
+            from app.socioeconomic_forms.services.filter_utils import apply_form_year_filter
+
+            query = apply_form_year_filter(Form.query)
             
             if form_type:
                 query = query.filter(Form.form_type == form_type)

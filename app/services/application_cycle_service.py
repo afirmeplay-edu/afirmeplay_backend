@@ -177,20 +177,41 @@ def applications_for_tests(test_ids: Sequence[str], year: Optional[int] = None):
     return q.all()
 
 
+def _ano_is_reading_year() -> bool:
+    """No relatório unificado, ``ano`` é o ano da leitura. O ano letivo é ``ano_letivo``."""
+    try:
+        from flask import has_request_context, request
+
+        if not has_request_context():
+            return False
+        if getattr(request, "blueprint", None) == "unified_report":
+            return True
+        path = request.path or ""
+        return path.startswith("/unified-report") or "/unified-report/" in path
+    except Exception:
+        return False
+
+
 def _request_cycle_args() -> Tuple[Optional[str], Optional[int]]:
     try:
         from flask import has_request_context, request
 
         if not has_request_context():
             return None, None
-        application_id = (
-            request.args.get("application_id")
-            or (request.get_json(silent=True) or {}).get("application_id")
+        body = request.get_json(silent=True) or {}
+        if not isinstance(body, dict):
+            body = {}
+        application_id = request.args.get("application_id") or body.get("application_id")
+        year_raw = (
+            request.args.get("ano_letivo")
+            or request.args.get("anoLetivo")
+            or body.get("ano_letivo")
+            or body.get("anoLetivo")
         )
-        year_raw = request.args.get("ano") or request.args.get("year")
-        if year_raw is None:
-            body = request.get_json(silent=True) or {}
-            year_raw = body.get("ano", body.get("year"))
+        if year_raw in (None, "") and not _ano_is_reading_year():
+            year_raw = request.args.get("ano") or request.args.get("year")
+            if year_raw is None:
+                year_raw = body.get("ano", body.get("year"))
         year = parse_year(year_raw) if year_raw not in (None, "") else None
         application_id = str(application_id).strip() if application_id else None
         return application_id, year
@@ -198,6 +219,58 @@ def _request_cycle_args() -> Tuple[Optional[str], Optional[int]]:
         raise
     except Exception:
         return None, None
+
+
+def _pinned_report_cycle(test_ids: Sequence[str]) -> Optional[List[str]]:
+    """Ciclo fixado por um ponto do comparativo. Vale só para o instrumento desse ponto."""
+    try:
+        from flask import g, has_app_context
+
+        if not has_app_context():
+            return None
+        pinned = getattr(g, "_pinned_report_cycle", None)
+        if not pinned:
+            return None
+        pinned_test, pinned_application = pinned
+        ids = [str(t) for t in (test_ids or []) if t]
+        if ids and any(item != str(pinned_test) for item in ids):
+            return None
+        return [str(pinned_application)]
+    except Exception:
+        return None
+
+
+class pinned_report_cycle:
+    """Fixa o ciclo de um ponto do comparativo durante o cálculo desse ponto."""
+
+    def __init__(self, test_id: Optional[str], application_id: Optional[str]):
+        self.test_id = str(test_id) if test_id else None
+        self.application_id = str(application_id) if application_id else None
+        self._previous = None
+        self._active = False
+
+    def __enter__(self):
+        if not self.test_id or not self.application_id:
+            return self
+        try:
+            from flask import g, has_app_context
+
+            if not has_app_context():
+                return self
+            self._previous = getattr(g, "_pinned_report_cycle", None)
+            g._pinned_report_cycle = (self.test_id, self.application_id)
+            self._active = True
+        except Exception:
+            self._active = False
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if not self._active:
+            return False
+        from flask import g
+
+        g._pinned_report_cycle = self._previous
+        return False
 
 
 def resolve_report_application_ids(
@@ -217,6 +290,10 @@ def resolve_report_application_ids(
         return None
 
     ids = [str(t) for t in (test_ids or []) if t and str(t).lower() != "all"]
+    if application_id is None and year is None:
+        pinned = _pinned_report_cycle(ids)
+        if pinned is not None:
+            return pinned
     req_app, req_year = (None, None)
     if application_id is None and year is None:
         req_app, req_year = _request_cycle_args()
@@ -486,6 +563,50 @@ def gabarito_matches_request_year(gabarito_id: str) -> bool:
     if year is None:
         return True
     return str(gabarito_id) in gabarito_ids_matching_year(year)
+
+
+def scope_query_to_request_cycle(query, model, test_ids: Optional[Sequence[str]] = None):
+    """Recorta uma consulta de cálculo pelo ciclo pedido.
+
+    Sem ano nem application_id, mantém a regra de relatório: um único ciclo
+    segue, e mais de um ciclo exige o ano.
+    """
+    if not hasattr(model, "application_id"):
+        return query
+    ids = [str(t) for t in (test_ids or []) if t and str(t).lower() != "all"]
+    if not ids:
+        application_id, year = _request_cycle_args()
+        if application_id is None and year is None:
+            return query
+        if application_id:
+            return query.filter(model.application_id == str(application_id))
+        application_ids = application_ids_for_year(int(year)) if _tables_ready() else []
+        if not _tables_ready():
+            return query
+        condition = model.application_id.in_(application_ids or ["__none__"])
+        test_column = getattr(model, "test_id", None)
+        if test_column is not None:
+            from app.models.testApplication import TestApplication
+
+            single_tests = (
+                db.session.query(TestApplication.test_id)
+                .group_by(TestApplication.test_id)
+                .having(db.func.count(TestApplication.id) == 1)
+                .subquery()
+            )
+            year_tests = db.session.query(TestApplication.test_id).filter(
+                TestApplication.year == int(year)
+            )
+            condition = or_(
+                condition,
+                db.and_(
+                    model.application_id.is_(None),
+                    test_column.in_(db.session.query(single_tests.c.test_id)),
+                    test_column.in_(year_tests),
+                ),
+            )
+        return query.filter(condition)
+    return cycle_filter_from_request(query, model, ids)
 
 
 def apply_class_test_year_filter(query, year: Optional[int] = None):
@@ -878,7 +999,28 @@ def find_answer(student_id: str, test_id: str, question_id: str, application_id:
     q = answers_query(student_id, test_id, application_id).filter(
         StudentAnswer.question_id == str(question_id)
     )
+    if application_id and hasattr(StudentAnswer, "application_id"):
+        linked = q.filter(StudentAnswer.application_id == str(application_id)).first()
+        if linked is not None:
+            return linked
     return q.first()
+
+
+def bind_answer_cycle(answer, application_id: Optional[str]):
+    """Liga uma resposta legada ao ciclo, sem violar a unicidade do ciclo."""
+    from app.models.studentAnswer import StudentAnswer
+
+    if answer is None or not application_id or getattr(answer, "application_id", None):
+        return answer
+    conflict = StudentAnswer.query.filter(
+        StudentAnswer.student_id == str(answer.student_id),
+        StudentAnswer.question_id == str(answer.question_id),
+        StudentAnswer.application_id == str(application_id),
+        StudentAnswer.id != str(answer.id),
+    ).first()
+    if conflict is None:
+        answer.application_id = str(application_id)
+    return answer
 
 
 def find_evaluation_result(student_id: str, test_id: str, application_id: Optional[str]):
@@ -906,6 +1048,253 @@ def application_id_from_session(session) -> Optional[str]:
     if app_id:
         return str(app_id)
     return None
+
+
+def _test_exists(test_id: str) -> bool:
+    from app.models.test import Test
+
+    try:
+        with db.session.begin_nested():
+            return Test.query.get(str(test_id)) is not None
+    except Exception:
+        return False
+
+
+def _cycle_for_dated_row(test_id: str, row, *, create_if_missing: bool):
+    app_id = getattr(row, "application_id", None)
+    if app_id:
+        cycle = get_test_application(app_id)
+        if cycle is not None:
+            return cycle
+    year = year_from_iso(getattr(row, "application", None))
+    if year is None:
+        return None
+    cycle = get_application_by_test_year(test_id, year)
+    if cycle is not None:
+        return cycle
+    if create_if_missing and _test_exists(test_id):
+        cycle, _ = get_or_create_test_application(test_id, year)
+        return cycle
+    return None
+
+
+def _choose_write_cycle(candidates):
+    """Escolhe um ciclo entre candidatos do próprio aluno.
+
+    candidates: (ciclo, janela_aberta, carimbo)
+    """
+    by_id = {}
+    for cycle, is_open, stamp in candidates:
+        if cycle is None:
+            continue
+        key = str(cycle.id)
+        current = by_id.get(key)
+        if current is None:
+            by_id[key] = [cycle, bool(is_open), stamp]
+            continue
+        current[1] = current[1] or bool(is_open)
+        if stamp is not None and (current[2] is None or str(stamp) > str(current[2])):
+            current[2] = stamp
+    items = list(by_id.values())
+    if not items:
+        return None
+    if len(items) == 1:
+        return items[0][0]
+
+    opened = [item for item in items if item[1]]
+    if len(opened) == 1:
+        return opened[0][0]
+
+    pool = opened if len(opened) > 1 else items
+    current_year = suggested_year()
+    current_items = [item for item in pool if int(item[0].year) == current_year]
+    if len(current_items) == 1:
+        return current_items[0][0]
+
+        stamped = [item for item in pool if item[2] is not None]
+    if stamped:
+        stamped.sort(key=lambda item: str(item[2]))
+        latest = stamped[-1]
+        same_latest = [item for item in stamped if str(item[2]) == str(latest[2])]
+        if len(same_latest) == 1:
+            return latest[0]
+
+    pool.sort(key=lambda item: int(item[0].year))
+    return pool[-1][0]
+
+
+def resolve_write_application(
+    test_id: str,
+    student_id: Optional[str] = None,
+    *,
+    application_id: Optional[str] = None,
+    year: Optional[int] = None,
+    reference_date=None,
+    create_if_missing: bool = True,
+):
+    """Ciclo em que uma nova sessão, resposta ou resultado deve ser gravado.
+
+    Prioridade: ciclo explícito, formulário físico do aluno, turma do aluno,
+    olimpíada do aluno e, por fim, o único ciclo da prova.
+    """
+    from app.models.classTest import ClassTest
+    from app.models.physicalTestForm import PhysicalTestForm
+    from app.models.student import Student
+    from app.models.studentTestOlimpics import StudentTestOlimpics
+
+    test_id = str(test_id)
+    if not _tables_ready():
+        return None
+
+    if application_id is None and year is None:
+        try:
+            application_id, year = _request_cycle_args()
+        except CycleResolutionError:
+            application_id, year = None, None
+        except Exception:
+            application_id, year = None, None
+
+    if application_id:
+        cycle = get_test_application(str(application_id))
+        if cycle is None or str(cycle.test_id) != test_id:
+            raise CycleResolutionError(
+                "application_id inválido para esta avaliação.",
+                status=400,
+            )
+        return cycle
+
+    if year is not None:
+        cycle = get_application_by_test_year(test_id, int(year))
+        if cycle is not None:
+            return cycle
+        if create_if_missing and _test_exists(test_id):
+            cycle, _ = get_or_create_test_application(test_id, int(year))
+            return cycle
+        return None
+
+    form_candidates = []
+    class_candidates = []
+    olympic_candidates = []
+
+    if student_id:
+        forms = PhysicalTestForm.query.filter_by(
+            test_id=test_id, student_id=str(student_id)
+        ).all()
+        for form in forms:
+            class_test = getattr(form, "class_test", None)
+            cycle = _cycle_for_dated_row(test_id, form, create_if_missing=False)
+            if cycle is None and class_test is not None:
+                cycle = _cycle_for_dated_row(test_id, class_test, create_if_missing=create_if_missing)
+            if cycle is None and getattr(form, "application_id", None) is None and create_if_missing:
+                inferred = year_from_iso(getattr(class_test, "application", None)) if class_test is not None else None
+                if inferred is not None and _test_exists(test_id):
+                    cycle, _ = get_or_create_test_application(test_id, inferred)
+            if cycle is None:
+                continue
+            source = class_test if class_test is not None else form
+            form_candidates.append(
+                (cycle, _class_test_window_open(source), getattr(form, "generated_at", None))
+            )
+        chosen = _choose_write_cycle(form_candidates)
+        if chosen is not None:
+            return chosen
+
+        student = Student.query.get(str(student_id))
+        class_id = getattr(student, "class_id", None) if student is not None else None
+        if class_id:
+            for class_test in ClassTest.query.filter_by(class_id=class_id, test_id=test_id).all():
+                cycle = _cycle_for_dated_row(test_id, class_test, create_if_missing=create_if_missing)
+                if cycle is None:
+                    continue
+                class_candidates.append(
+                    (cycle, _class_test_window_open(class_test), getattr(class_test, "application", None))
+                )
+        chosen = _choose_write_cycle(class_candidates)
+        if chosen is not None:
+            return chosen
+
+        for olympic in StudentTestOlimpics.query.filter_by(
+            student_id=str(student_id), test_id=test_id
+        ).all():
+            cycle = _cycle_for_dated_row(test_id, olympic, create_if_missing=create_if_missing)
+            if cycle is None:
+                continue
+            olympic_candidates.append(
+                (cycle, _class_test_window_open(olympic), getattr(olympic, "application", None))
+            )
+        chosen = _choose_write_cycle(olympic_candidates)
+        if chosen is not None:
+            return chosen
+
+    apps = list_test_applications(test_id)
+    if len(apps) == 1:
+        return apps[0]
+    if len(apps) > 1:
+        inferred = year_from_iso(reference_date) if reference_date is not None else None
+        if inferred is not None:
+            for cycle in apps:
+                if int(cycle.year) == int(inferred):
+                    return cycle
+        current_year = suggested_year()
+        current = [cycle for cycle in apps if int(cycle.year) == current_year]
+        if len(current) == 1:
+            return current[0]
+        return apps[-1]
+
+    if not create_if_missing or not _test_exists(test_id):
+        return None
+
+    inferred_years = set()
+    for class_test in ClassTest.query.filter_by(test_id=test_id).all():
+        inferred = year_from_iso(getattr(class_test, "application", None))
+        if inferred is not None:
+            inferred_years.add(inferred)
+    if reference_date is not None:
+        inferred = year_from_iso(reference_date)
+        if inferred is not None:
+            inferred_years.add(inferred)
+    if len(inferred_years) == 1:
+        cycle_year = next(iter(inferred_years))
+    elif len(inferred_years) > 1:
+        current_year = suggested_year()
+        cycle_year = current_year if current_year in inferred_years else max(inferred_years)
+    else:
+        cycle_year = suggested_year()
+    cycle, _ = _get_or_create_if_possible(test_id, cycle_year)
+    return cycle
+
+
+def _get_or_create_if_possible(test_id: str, year: int):
+    if not _test_exists(test_id):
+        return None, False
+    return get_or_create_test_application(test_id, year)
+
+
+def resolve_write_application_id(test_id: str, student_id: Optional[str] = None, **kwargs) -> Optional[str]:
+    cycle = resolve_write_application(test_id, student_id, **kwargs)
+    return str(cycle.id) if cycle is not None else None
+
+
+def physical_form_for_cycle(test_id: str, student_id: str, application_id: Optional[str]):
+    from app.models.physicalTestForm import PhysicalTestForm
+
+    form_query = PhysicalTestForm.query.filter_by(test_id=str(test_id), student_id=str(student_id))
+    if application_id and hasattr(PhysicalTestForm, "application_id"):
+        form = form_query.filter(PhysicalTestForm.application_id == str(application_id)).first()
+        if form is not None:
+            return form
+        form = form_query.filter(PhysicalTestForm.application_id.is_(None)).first()
+        return bind_row_cycle(form, application_id)
+    return form_query.first()
+
+
+def bind_row_cycle(row, application_id: Optional[str]):
+    """Preenche application_id legado sem trocar um ciclo já gravado."""
+    if row is None or not application_id or not hasattr(row, "application_id"):
+        return row
+    if not getattr(row, "application_id", None):
+        row.application_id = str(application_id)
+    return row
 
 
 def get_or_create_answer_sheet_application(gabarito_id: str, year: int):

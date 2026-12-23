@@ -617,8 +617,10 @@ def _obter_escolas_por_formulario_municipio(
         Lista no formato [{"id": "...", "nome": "...", "name": "..."}]
     """
     try:
+        from app.socioeconomic_forms.services.filter_utils import form_matches_request_year
+
         form = Form.query.get(form_id)
-        if not form:
+        if not form or not form_matches_request_year(form):
             return []
 
         city = City.query.get(municipio_id)

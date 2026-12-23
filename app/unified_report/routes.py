@@ -106,6 +106,10 @@ def opcoes_filtros():
     except PermissionError as pe:
         return jsonify({"error": str(pe)}), 403
     except Exception as e:
+        from app.services.application_cycle_service import CycleResolutionError
+
+        if isinstance(e, CycleResolutionError):
+            return jsonify(e.payload), e.status
         logger.exception("Erro em /unified-report/opcoes-filtros: %s", e)
         return jsonify({"error": "Erro ao obter opções de filtro"}), 500
 
@@ -229,5 +233,9 @@ def dados_relatorio():
     except ValueError as ve:
         return jsonify({"error": str(ve)}), 400
     except Exception as e:
+        from app.services.application_cycle_service import CycleResolutionError
+
+        if isinstance(e, CycleResolutionError):
+            return jsonify(e.payload), e.status
         logger.exception("Erro em /unified-report/dados: %s", e)
         return jsonify({"error": "Erro ao gerar o relatório unificado"}), 500

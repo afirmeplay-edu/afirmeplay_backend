@@ -62,7 +62,9 @@ class ExcelEvolutionExporter:
         if not comparison_data:
             raise ValueError("Não foi possível obter dados de comparação")
 
-        tests = Test.query.filter(Test.id.in_(test_ids)).all()
+        from app.services.evolution_points_service import resolve_comparison_tests
+
+        tests, _missing, _resolved = resolve_comparison_tests(test_ids)
         if not municipality or not state:
             municipality, state = self._extract_location_info(tests)
 

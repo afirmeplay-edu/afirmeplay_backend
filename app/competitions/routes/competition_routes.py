@@ -681,6 +681,9 @@ def start_competition_test(competition_id):
         else:
             return jsonify({"error": "Fora do período de aplicação da competição"}), 410
 
+    competition_test_id = str(c.test_id)
+    competition_application = c.application
+
     # TestSession deve ficar no mesmo schema do teste (competition_schema)
     ctx = get_current_tenant_context()
     tenant_schema = (ctx.schema if (ctx and ctx.has_tenant_context) else None) or None
@@ -688,13 +691,30 @@ def start_competition_test(competition_id):
     if comp_schema:
         set_search_path(comp_schema)
 
-    # Sessão existente: em_andamento → retornar (mesmo formato de sucesso para o front abrir a prova); finalizada/expirada → não permitir nova
+    from app.services.application_cycle_service import (
+        bind_row_cycle,
+        resolve_write_application,
+        session_query_for_cycle,
+        suggested_year,
+        year_from_iso,
+    )
+
+    cycle = resolve_write_application(
+        competition_test_id,
+        student_id,
+        year=year_from_iso(competition_application) or suggested_year(),
+    )
+    application_id = str(cycle.id) if cycle is not None else None
+
+    # Sessão existente neste ciclo: em_andamento → retornar; finalizada/expirada → não permitir nova
     existing = (
-        TestSession.query.filter_by(student_id=student_id, test_id=c.test_id)
+        session_query_for_cycle(student_id, competition_test_id, application_id)
         .order_by(TestSession.created_at.desc())
         .first()
     )
     if existing:
+        bind_row_cycle(existing, application_id)
+        db.session.commit()
         if existing.status in ('finalizada', 'expirada', 'corrigida', 'revisada'):
             return jsonify({
                 "error": "Prova já foi realizada",
@@ -713,7 +733,8 @@ def start_competition_test(competition_id):
     # Criar nova sessão
     session = TestSession(
         student_id=student_id,
-        test_id=c.test_id,
+        test_id=competition_test_id,
+        application_id=application_id,
         time_limit_minutes=None,
         ip_address=request.remote_addr,
         user_agent=request.headers.get('User-Agent'),

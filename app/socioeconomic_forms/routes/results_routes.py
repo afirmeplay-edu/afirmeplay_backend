@@ -31,6 +31,35 @@ def _get_tenant_schema():
 
 bp = Blueprint('socioeconomic_results', __name__, url_prefix='/forms')
 
+
+@bp.before_request
+def _respeitar_ano_do_formulario():
+    """Se ``ano`` vier na consulta, o formulário precisa ter sido aplicado nesse ano."""
+    view_args = request.view_args or {}
+    form_id = view_args.get("form_id")
+    if not form_id:
+        return None
+    from app.services.application_cycle_service import CycleResolutionError, request_filter_year
+
+    try:
+        year = request_filter_year()
+    except CycleResolutionError as exc:
+        return jsonify(exc.payload), exc.status
+    if year is None:
+        return None
+    from app.socioeconomic_forms.models.form import Form
+    from app.socioeconomic_forms.services.filter_utils import form_matches_request_year
+
+    form = Form.query.get(str(form_id))
+    if form is None:
+        return None
+    if not form_matches_request_year(form):
+        return jsonify({
+            "error": "O formulário não foi aplicado no ano letivo informado.",
+            "ano": year,
+        }), 404
+    return None
+
 logger = logging.getLogger(__name__)
 
 # Job em voo por (form, filtros). Evita reenfileirar a mesma task a cada poll de 2,5 s.
@@ -288,6 +317,10 @@ def get_inse_avaliacao_report(form_id):
     except ValueError as e:
         return jsonify({"error": str(e)}), 400
     except Exception as e:
+        from app.services.application_cycle_service import CycleResolutionError
+
+        if isinstance(e, CycleResolutionError):
+            return jsonify(e.payload), e.status
         logger.error(f"Erro ao obter relatório INSE x Avaliação: {str(e)}", exc_info=True)
         return jsonify({"error": "Erro ao processar solicitação", "details": str(e)}), 500
 

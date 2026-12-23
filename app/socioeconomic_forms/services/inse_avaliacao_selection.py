@@ -272,6 +272,9 @@ def _applications_by_class(
         q = q.filter(ClassTest.test_id.in_(list(test_ids)))
 
     q = apply_class_test_period_filter(q, bounds)
+    from app.services.application_cycle_service import apply_class_test_year_filter
+
+    q = apply_class_test_year_filter(q)
     rows = q.all()
 
     from app.services.adap_resultado_pareado import (
@@ -307,7 +310,9 @@ def _students_with_answers(
         return result
     from app.models.studentAnswer import StudentAnswer
 
-    rows = (
+    from app.services.application_cycle_service import scope_query_to_request_cycle
+
+    rows = scope_query_to_request_cycle(
         StudentAnswer.query.with_entities(
             StudentAnswer.student_id,
             StudentAnswer.test_id,
@@ -315,10 +320,10 @@ def _students_with_answers(
         .filter(
             StudentAnswer.student_id.in_(list(student_ids)),
             StudentAnswer.test_id.in_(list(test_ids)),
-        )
-        .distinct()
-        .all()
-    )
+        ),
+        StudentAnswer,
+        list(test_ids),
+    ).distinct().all()
     for sid, tid in rows:
         result[str(sid)].add(str(tid))
     return result

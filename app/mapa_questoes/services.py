@@ -205,10 +205,17 @@ def build_mapa_questoes_digital(
 
     answers_by_student: Dict[Any, Dict[Any, StudentAnswer]] = defaultdict(dict)
     if participant_ids:
-        for row in StudentAnswer.query.filter(
-            StudentAnswer.test_id == str(avaliacao_id),
-            StudentAnswer.student_id.in_(participant_ids),
-        ).all():
+        from app.services.application_cycle_service import scope_query_to_request_cycle
+
+        answer_query = scope_query_to_request_cycle(
+            StudentAnswer.query.filter(
+                StudentAnswer.test_id == str(avaliacao_id),
+                StudentAnswer.student_id.in_(participant_ids),
+            ),
+            StudentAnswer,
+            [str(avaliacao_id)],
+        )
+        for row in answer_query.all():
             answers_by_student[row.student_id][row.question_id] = row
 
     total_acertos = 0

@@ -851,7 +851,9 @@ class FormService:
             dict: Dicionário com 'data' e 'pagination'
         """
         try:
-            query = Form.query
+            from app.socioeconomic_forms.services.filter_utils import apply_form_year_filter
+
+            query = apply_form_year_filter(Form.query)
             
             # Filtro por criador (formulários que o usuário criou)
             if created_by:

@@ -697,8 +697,10 @@ class PhotoAnswersService:
             resolve_student_application,
         )
 
+        from app.services.application_cycle_service import resolve_write_application
+
         student = Student.query.get(student_id)
-        cycle, _ct, _ol = resolve_student_application(student, test_id) if student else (None, None, None)
+        cycle = resolve_write_application(test_id, student_id, create_if_missing=False) if student else None
         rows = answers_query(student_id, test_id, getattr(cycle, "id", None)).all()
         if not rows:
             return {}
@@ -788,6 +790,13 @@ class PhotoAnswersService:
             if m["order"] not in normalized:
                 normalized[m["order"]] = None
 
+        from app.services.application_cycle_service import (
+            bind_answer_cycle,
+            find_answer,
+            resolve_write_application_id,
+        )
+        application_id = resolve_write_application_id(str(test_id), str(student_id))
+
         try:
             now = datetime.utcnow()
             saved = []
@@ -799,14 +808,11 @@ class PhotoAnswersService:
                 if letter and correct:
                     is_correct = letter.upper() == str(correct).upper()
 
-                existing_row = StudentAnswer.query.filter_by(
-                    student_id=student_id,
-                    test_id=test_id,
-                    question_id=question_id,
-                ).first()
+                existing_row = find_answer(student_id, test_id, question_id, application_id)
 
                 answer_text = letter if letter else ""
                 if existing_row:
+                    bind_answer_cycle(existing_row, application_id)
                     existing_row.answer = answer_text
                     existing_row.is_correct = is_correct
                     existing_row.answered_at = now
@@ -823,6 +829,7 @@ class PhotoAnswersService:
                     row = StudentAnswer(
                         student_id=student_id,
                         test_id=test_id,
+                        application_id=application_id,
                         question_id=question_id,
                         answer=answer_text,
                         is_correct=is_correct,
@@ -841,7 +848,7 @@ class PhotoAnswersService:
                     }
                 )
 
-            session_id = cls._ensure_session(test_id, student_id)
+            session_id = cls._ensure_session(test_id, student_id, application_id)
             db.session.flush()
 
             from app.services.evaluation_result_service import EvaluationResultService
@@ -852,7 +859,7 @@ class PhotoAnswersService:
                 session_id=session_id,
             )
 
-            cls._mark_physical_form_corrected(test_id, student_id)
+            cls._mark_physical_form_corrected(test_id, student_id, application_id)
             db.session.commit()
 
             logger.info(
@@ -877,29 +884,35 @@ class PhotoAnswersService:
             raise
 
     @classmethod
-    def _ensure_session(cls, test_id: str, student_id: str) -> str:
-        existing = TestSession.query.filter_by(
-            test_id=test_id,
-            student_id=student_id,
-            status="corrigida",
-            user_agent=PHOTO_SCAN_USER_AGENT,
+    def _ensure_session(cls, test_id: str, student_id: str, application_id: Optional[str] = None) -> str:
+        from app.services.application_cycle_service import (
+            bind_row_cycle,
+            resolve_write_application_id,
+            session_query_for_cycle,
+        )
+
+        if application_id is None:
+            application_id = resolve_write_application_id(str(test_id), str(student_id))
+        cycle_sessions = session_query_for_cycle(student_id, test_id, application_id)
+        existing = cycle_sessions.filter(
+            TestSession.status == "corrigida",
+            TestSession.user_agent == PHOTO_SCAN_USER_AGENT,
         ).first()
         if existing:
+            bind_row_cycle(existing, application_id)
             return existing.id
 
-        # Reutilizar sessão de correção física se existir
-        legacy = TestSession.query.filter_by(
-            test_id=test_id,
-            student_id=student_id,
-            status="corrigida",
-        ).first()
+        # Reutilizar sessão de correção física do mesmo ciclo se existir
+        legacy = cycle_sessions.filter(TestSession.status == "corrigida").first()
         if legacy:
+            bind_row_cycle(legacy, application_id)
             return legacy.id
 
         session = TestSession(
             id=str(uuid.uuid4()),
             student_id=student_id,
             test_id=test_id,
+            application_id=application_id,
             time_limit_minutes=None,
             ip_address=None,
             user_agent=PHOTO_SCAN_USER_AGENT,
@@ -912,10 +925,19 @@ class PhotoAnswersService:
         return session.id
 
     @classmethod
-    def _mark_physical_form_corrected(cls, test_id: str, student_id: str) -> None:
-        form = PhysicalTestForm.query.filter_by(
+    def _mark_physical_form_corrected(cls, test_id: str, student_id: str, application_id: Optional[str] = None) -> None:
+        from app.services.application_cycle_service import bind_row_cycle
+
+        form_query = PhysicalTestForm.query.filter_by(
             test_id=test_id, student_id=student_id
-        ).first()
+        )
+        if application_id and hasattr(PhysicalTestForm, "application_id"):
+            form = form_query.filter(PhysicalTestForm.application_id == str(application_id)).first()
+            if form is None:
+                form = form_query.filter(PhysicalTestForm.application_id.is_(None)).first()
+                bind_row_cycle(form, application_id)
+        else:
+            form = form_query.first()
         if not form:
             return
         if not form.answer_sheet_sent_at:

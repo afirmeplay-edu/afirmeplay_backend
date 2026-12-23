@@ -142,3 +142,56 @@ def form_scope_needs_geo_school_check(
     if filters.get('escola') and normalize_id_list(filters.get('escola')):
         return False
     return bool(filters.get('municipio') or filters.get('estado'))
+
+
+def form_application_year_expr():
+    """Ano de aplicação do formulário: primeiro envio, senão a criação.
+
+    ``print_cover_year`` não entra nessa regra.
+    """
+    from sqlalchemy import func, select
+
+    from app import db
+    from app.socioeconomic_forms.models.form import Form
+    from app.socioeconomic_forms.models.form_recipient import FormRecipient
+
+    first_sent = (
+        select(func.min(FormRecipient.sent_at))
+        .where(FormRecipient.form_id == Form.id)
+        .correlate(Form)
+        .scalar_subquery()
+    )
+    return func.extract("year", func.coalesce(first_sent, Form.created_at))
+
+
+def apply_form_year_filter(query, year: Optional[int] = None):
+    """Recorta formulários socioeconômicos pelo ano de aplicação do próprio formulário."""
+    from app.services.application_cycle_service import request_filter_year
+
+    if year is None:
+        year = request_filter_year()
+    if year is None:
+        return query
+    return query.filter(form_application_year_expr() == int(year))
+
+
+def form_matches_request_year(form) -> bool:
+    from app.services.application_cycle_service import request_filter_year
+
+    year = request_filter_year()
+    if year is None or form is None:
+        return True
+    from sqlalchemy import func
+
+    from app import db
+    from app.socioeconomic_forms.models.form_recipient import FormRecipient
+
+    sent = (
+        db.session.query(func.min(FormRecipient.sent_at))
+        .filter(FormRecipient.form_id == form.id)
+        .scalar()
+    )
+    stamp = sent or getattr(form, "created_at", None)
+    if stamp is None:
+        return True
+    return int(stamp.year) == int(year)

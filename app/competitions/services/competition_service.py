@@ -1024,10 +1024,28 @@ class CompetitionService:
             if existing:
                 raise ValidationError("Aluno já está inscrito nesta competição")
 
-            if StudentTestOlimpics.query.filter_by(
+            from app.services.application_cycle_service import (
+                get_or_create_test_application,
+                suggested_year,
+                year_from_iso,
+            )
+
+            cycle_year = year_from_iso(application) or suggested_year()
+            cycle, _cycle_created = get_or_create_test_application(str(test_id), cycle_year)
+            cycle_id = str(cycle.id)
+            existing_olympic = StudentTestOlimpics.query.filter_by(
                 student_id=student_id,
                 test_id=test_id,
-            ).first():
+                application_id=cycle_id,
+            ).first()
+            if existing_olympic is None:
+                legacy_olympic = StudentTestOlimpics.query.filter_by(
+                    student_id=student_id,
+                    test_id=test_id,
+                ).filter(StudentTestOlimpics.application_id.is_(None)).first()
+                if legacy_olympic is not None:
+                    existing_olympic = legacy_olympic
+            if existing_olympic:
                 raise ValidationError("Aluno já possui inscrição para a prova desta competição")
 
             # Competição em public: tenant.competition_enrollments pode ter FK para tenant.competitions,
@@ -1059,6 +1077,7 @@ class CompetitionService:
             st_o = StudentTestOlimpics(
                 student_id=student_id,
                 test_id=test_id,
+                application_id=cycle_id,
                 application=app_str,
                 expiration=exp_str,
                 timezone=timezone,
@@ -1094,6 +1113,7 @@ class CompetitionService:
             if competition.is_application_open or competition.is_finished:
                 raise ValidationError("Não é possível cancelar inscrição após o início do período de aplicação")
             test_id = competition.test_id
+            competition_application = competition.application
         finally:
             set_search_path(previous)
 
@@ -1108,10 +1128,22 @@ class CompetitionService:
                 raise ValidationError("Aluno não está inscrito nesta competição")
 
             enrollment.status = 'cancelado'
-            st_o = StudentTestOlimpics.query.filter_by(
-                student_id=student_id,
-                test_id=test_id,
-            ).first()
+            from app.services.application_cycle_service import get_application_by_test_year, year_from_iso
+
+            cycle_year = year_from_iso(competition_application)
+            cycle = get_application_by_test_year(str(test_id), cycle_year) if cycle_year else None
+            st_o = None
+            if cycle is not None:
+                st_o = StudentTestOlimpics.query.filter_by(
+                    student_id=student_id,
+                    test_id=test_id,
+                    application_id=str(cycle.id),
+                ).first()
+            if st_o is None:
+                st_o = StudentTestOlimpics.query.filter_by(
+                    student_id=student_id,
+                    test_id=test_id,
+                ).filter(StudentTestOlimpics.application_id.is_(None)).first()
             if st_o:
                 db.session.delete(st_o)
             db.session.commit()

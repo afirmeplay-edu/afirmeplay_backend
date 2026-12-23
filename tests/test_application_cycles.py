@@ -84,6 +84,19 @@ class TestApplicationCycleRules(unittest.TestCase):
         ), patch.object(svc, "_request_cycle_args", return_value=(None, None)):
             self.assertEqual(svc.resolve_report_application_ids(["t1"]), ["app-2026"])
 
+    def test_correcao_escolhe_ciclo_aberto_do_aluno(self):
+        from app.services.application_cycle_service import _choose_write_cycle
+
+        old = SimpleNamespace(id="app-2026", year=2026)
+        new = SimpleNamespace(id="app-2027", year=2027)
+        chosen = _choose_write_cycle([
+            (old, False, "2026-03-01"),
+            (new, True, "2027-03-01"),
+        ])
+        self.assertEqual(chosen.id, "app-2027")
+        only = _choose_write_cycle([(old, False, "2026-03-01")])
+        self.assertEqual(only.id, "app-2026")
+
     def test_ano_explicito_seleciona_somente_aquele_ciclo(self):
         from app.services import application_cycle_service as svc
 
@@ -94,6 +107,48 @@ class TestApplicationCycleRules(unittest.TestCase):
             ids = svc.resolve_report_application_ids(["t1"], year=2027)
             mocked.assert_called_with(["t1"], year=2027)
             self.assertEqual(ids, ["app-2027"])
+
+
+    def test_ano_letivo_nao_confunde_ano_da_leitura(self):
+        from flask import Blueprint, Flask
+        from app.services.application_cycle_service import request_filter_year
+
+        app = Flask(__name__)
+        unified = Blueprint("unified_report", __name__, url_prefix="/unified-report")
+        other = Blueprint("mapa_questoes", __name__, url_prefix="/mapa-questoes")
+
+        @unified.route("/dados")
+        def dados():
+            return str(request_filter_year())
+
+        @other.route("/resumo")
+        def resumo():
+            return str(request_filter_year())
+
+        app.register_blueprint(unified)
+        app.register_blueprint(other)
+        client = app.test_client()
+        self.assertEqual(client.get("/unified-report/dados?ano=2025").get_data(as_text=True), "None")
+        self.assertEqual(
+            client.get("/unified-report/dados?ano=2025&ano_letivo=2026").get_data(as_text=True),
+            "2026",
+        )
+        self.assertEqual(client.get("/mapa-questoes/resumo?ano=2027").get_data(as_text=True), "2027")
+        self.assertEqual(
+            client.get("/mapa-questoes/resumo?ano_letivo=2026&ano=2027").get_data(as_text=True),
+            "2026",
+        )
+
+    def test_ponto_do_comparativo_fixa_o_proprio_ciclo(self):
+        from flask import Flask
+        from app.services import application_cycle_service as svc
+
+        app = Flask(__name__)
+        with app.test_request_context("/test/compare?ano=2027", method="POST"):
+            with patch.object(svc, "_tables_ready", return_value=True):
+                with svc.pinned_report_cycle("t1", "app-2026"):
+                    self.assertEqual(svc.resolve_report_application_ids(["t1"]), ["app-2026"])
+                    self.assertIsNone(svc._pinned_report_cycle(["t2"]))
 
 
 if __name__ == "__main__":

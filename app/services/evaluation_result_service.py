@@ -196,8 +196,27 @@ class EvaluationResultService:
                 find_evaluation_result,
             )
 
-            session_row = TestSession.query.get(session_id)
+            from app.services.application_cycle_service import (
+                bind_row_cycle,
+                resolve_write_application_id,
+            )
+
+            session_row = TestSession.query.get(session_id) if session_id else None
             application_id = application_id_from_session(session_row)
+            if not application_id:
+                stored = (
+                    EvaluationResult.query.filter_by(student_id=str(student_id), test_id=str(test_id))
+                    .filter(EvaluationResult.application_id.isnot(None))
+                    .all()
+                    if hasattr(EvaluationResult, "application_id")
+                    else []
+                )
+                stored_cycles = {str(row.application_id) for row in stored if row.application_id}
+                if len(stored_cycles) == 1:
+                    application_id = next(iter(stored_cycles))
+                else:
+                    application_id = resolve_write_application_id(str(test_id), str(student_id))
+                bind_row_cycle(session_row, application_id)
             raw_answers = answers_query(student_id, test_id, application_id).all()
 
             # Deduplicar por questão: manter a resposta mais recente por question_id
@@ -372,6 +391,7 @@ class EvaluationResultService:
 
             if existing_result:
                 # Atualizar resultado existente (não alterar session_id para evitar problemas de FK)
+                bind_row_cycle(existing_result, application_id)
                 existing_result.correct_answers = correct_answers
                 existing_result.total_questions = total_questions
                 existing_result.score_percentage = score_percentage

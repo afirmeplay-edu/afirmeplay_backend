@@ -1077,14 +1077,21 @@ def correct_evaluation(session_id):
             manual_points = question_data.get('manual_points', 0)
             feedback = question_data.get('feedback', '')
             
-            # Buscar resposta do aluno
-            answer = StudentAnswer.query.filter_by(
-                student_id=session.student_id,
-                test_id=session.test_id,
-                question_id=question_id
-            ).first()
+            # Buscar resposta do aluno neste ciclo
+            from app.services.application_cycle_service import (
+                bind_answer_cycle,
+                bind_row_cycle,
+                find_answer,
+                resolve_write_application_id,
+            )
+            application_id = getattr(session, "application_id", None) or resolve_write_application_id(
+                str(session.test_id), str(session.student_id)
+            )
+            bind_row_cycle(session, application_id)
+            answer = find_answer(session.student_id, session.test_id, question_id, application_id)
             
             if answer:
+                bind_answer_cycle(answer, application_id)
                 answer.is_correct = is_correct
                 answer.manual_score = manual_points if manual_points is not None else (1 if is_correct else 0)
                 answer.feedback = feedback
@@ -1160,14 +1167,21 @@ def finalize_evaluation(session_id):
             manual_points = question_data.get('manual_points', 0)
             feedback = question_data.get('feedback', '')
             
-            # Buscar resposta do aluno
-            answer = StudentAnswer.query.filter_by(
-                student_id=session.student_id,
-                test_id=session.test_id,
-                question_id=question_id
-            ).first()
+            # Buscar resposta do aluno neste ciclo
+            from app.services.application_cycle_service import (
+                bind_answer_cycle,
+                bind_row_cycle,
+                find_answer,
+                resolve_write_application_id,
+            )
+            application_id = getattr(session, "application_id", None) or resolve_write_application_id(
+                str(session.test_id), str(session.student_id)
+            )
+            bind_row_cycle(session, application_id)
+            answer = find_answer(session.student_id, session.test_id, question_id, application_id)
             
             if answer:
+                bind_answer_cycle(answer, application_id)
                 answer.is_correct = is_correct
                 answer.manual_score = manual_points if manual_points is not None else (1 if is_correct else 0)
                 answer.feedback = feedback

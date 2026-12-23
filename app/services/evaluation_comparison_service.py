@@ -32,6 +32,30 @@ def _as_naive_utc(value: Any) -> datetime:
     return value
 
 
+class _ComparisonPoint:
+    """Ponto do comparativo. ``id`` é o id recebido; ``instrument_id`` é a prova."""
+
+    def __init__(self, test, point_id, application_id=None):
+        object.__setattr__(self, "_test", test)
+        object.__setattr__(self, "id", str(point_id))
+        object.__setattr__(self, "instrument_id", str(test.id))
+        object.__setattr__(self, "application_id", str(application_id) if application_id else None)
+
+    def __getattr__(self, name):
+        return getattr(self._test, name)
+
+
+def _instrument_id(test_or_id) -> str:
+    instrument = getattr(test_or_id, "instrument_id", None)
+    if instrument:
+        return str(instrument)
+    raw = str(getattr(test_or_id, "id", test_or_id))
+    from app.services.evolution_points_service import _resolve_evolution_point
+
+    resolved, _application_id = _resolve_evolution_point(raw)
+    return resolved
+
+
 class EvaluationComparisonService:
     
     @staticmethod
@@ -66,7 +90,15 @@ class EvaluationComparisonService:
         Returns:
             Dicionário com comparação completa ou None se erro
         """
-        if grupos and any(len(group) > 1 for group in grupos):
+        from app.services.evolution_points_service import comparison_uses_cycles, resolve_comparison_tests
+
+        uses_cycles = False
+        if grupos:
+            _tests, _missing, resolved = resolve_comparison_tests(
+                [item for group in grupos for item in group]
+            )
+            uses_cycles = comparison_uses_cycles(resolved)
+        if grupos and (uses_cycles or any(len(group) > 1 for group in grupos)):
             return EvaluationComparisonService.compare_grouped_points(
                 grupos,
                 escopo_calculo=escopo_calculo,
@@ -104,11 +136,17 @@ class EvaluationComparisonService:
             # Buscar datas de aplicação e ordenar cronologicamente
             dates_start = time.time()
             from app.models.classTest import ClassTest
+            from app.services.application_cycle_service import cycle_filter_from_request
+
             tests_with_dates = []
             
             for test in tests:
-                # Buscar data de aplicação mais antiga (primeira aplicação)
-                class_tests = ClassTest.query.filter_by(test_id=test.id).all()
+                # Buscar data de aplicação mais antiga do ciclo pedido
+                class_tests = cycle_filter_from_request(
+                    ClassTest.query.filter_by(test_id=test.id),
+                    ClassTest,
+                    [str(test.id)],
+                ).all()
                 application_date = None
                 
                 for ct in class_tests:
@@ -177,7 +215,11 @@ class EvaluationComparisonService:
                     results = _dedupe_evaluation_results_by_student(results)
                 else:
                     class_ids_by_test[test.id] = []
-                    results = EvaluationResult.query.filter_by(test_id=test.id).all()
+                    results = cycle_filter_from_request(
+                        EvaluationResult.query.filter_by(test_id=test.id),
+                        EvaluationResult,
+                        [str(test.id)],
+                    ).all()
                 results = EvaluationComparisonService._notas_do_ponto(
                     test.id,
                     class_ids_by_test.get(test.id) or [],
@@ -518,6 +560,7 @@ class EvaluationComparisonService:
         from app.services.contexto_avaliacao import resolve_contexto_avaliacao
 
         ids = test_ids if isinstance(test_ids, (list, tuple)) else [test_ids]
+        ids = [_instrument_id(item) for item in ids]
         try:
             _course, has_matematica = resolve_contexto_avaliacao(ids)
         except Exception:
@@ -1128,7 +1171,7 @@ class EvaluationComparisonService:
             logging.info(f"Nenhuma disciplina encontrada em subjects_info, buscando nas questões do teste {test.id}")
             
             # Buscar questões do teste
-            test_question_ids = [tq.question_id for tq in TestQuestion.query.filter_by(test_id=test.id).all()]
+            test_question_ids = [tq.question_id for tq in TestQuestion.query.filter_by(test_id=_instrument_id(test)).all()]
             if test_question_ids:
                 questions = Question.query.filter(Question.id.in_(test_question_ids)).all()
                 
@@ -1147,7 +1190,10 @@ class EvaluationComparisonService:
     @staticmethod
     def _get_questions_by_subject(test_id: str, subject_id: str) -> List[Question]:
         """Busca questões de um teste por disciplina"""
-        test_question_ids = [tq.question_id for tq in TestQuestion.query.filter_by(test_id=test_id).order_by(TestQuestion.order).all()]
+        test_question_ids = [
+            tq.question_id
+            for tq in TestQuestion.query.filter_by(test_id=_instrument_id(test_id)).order_by(TestQuestion.order).all()
+        ]
         
         if not test_question_ids:
             return []
@@ -1385,7 +1431,27 @@ class EvaluationComparisonService:
 
         grade_id_by_str: Dict[str, str] = {}
         classes_list: List[Dict[str, str]] = []
-        class_tests = ClassTest.query.filter_by(test_id=str(test.id)).all()
+        from app.services.application_cycle_service import (
+            _pinned_report_cycle,
+            _request_cycle_args,
+            cycle_filter_from_request,
+            pinned_report_cycle,
+        )
+
+        instrument_id = str(getattr(test, "instrument_id", None) or test.id)
+        application_id = getattr(test, "application_id", None)
+        request_application, request_year = _request_cycle_args()
+        query = ClassTest.query.filter_by(test_id=instrument_id)
+        if (
+            application_id
+            or request_application
+            or request_year is not None
+            or _pinned_report_cycle([instrument_id]) is not None
+        ):
+            with pinned_report_cycle(instrument_id, application_id):
+                class_tests = cycle_filter_from_request(query, ClassTest, [instrument_id]).all()
+        else:
+            class_tests = query.all()
         class_ids = [ct.class_id for ct in class_tests if ct.class_id]
         if class_ids:
             for class_obj in Class.query.filter(Class.id.in_(class_ids)).all():
@@ -1550,31 +1616,41 @@ class EvaluationComparisonService:
             actual_student_id = student_obj.id
             logging.info(f"Aluno encontrado - user_id: {student_id}, student_id: {actual_student_id}")
             
-            # Buscar todas as avaliações
-            tests = Test.query.filter(Test.id.in_(test_ids)).all()
-            
-            if len(tests) != len(test_ids):
-                missing_ids = set(test_ids) - {t.id for t in tests}
+            # Buscar todas as avaliações. O id recebido pode ser a prova ou o ciclo.
+            from app.services.application_cycle_service import cycle_filter_from_request, pinned_report_cycle
+            from app.services.evolution_points_service import resolve_comparison_tests
+
+            instruments, missing_ids, resolved = resolve_comparison_tests(test_ids)
+            if missing_ids:
                 logging.error(f"Avaliações não encontradas: {missing_ids}")
                 return None
-            
-            # Verificar se todas as avaliações foram aplicadas à classe (uma query, só test_ids pedidos)
-            class_tests = ClassTest.query.filter(
-                ClassTest.class_id == student_obj.class_id,
-                ClassTest.test_id.in_(test_ids)
-            ).all()
-            applied_test_ids = {ct.test_id for ct in class_tests}
-            not_applied_tests = set(test_ids) - applied_test_ids
+            instruments_by_id = {str(item.id): item for item in instruments}
+            tests = []
+            for raw_id in test_ids:
+                instrument_id, application_id = resolved[str(raw_id)]
+                tests.append(_ComparisonPoint(instruments_by_id[instrument_id], raw_id, application_id))
+
+            # Verificar se todas as avaliações foram aplicadas à classe no ciclo do ponto
+            class_tests_by_test = {}
+            not_applied_tests = []
+            for test in tests:
+                with pinned_report_cycle(test.instrument_id, test.application_id):
+                    rows = cycle_filter_from_request(
+                        ClassTest.query.filter(
+                            ClassTest.class_id == student_obj.class_id,
+                            ClassTest.test_id == test.instrument_id,
+                        ),
+                        ClassTest,
+                        [test.instrument_id],
+                    ).all()
+                if not rows:
+                    not_applied_tests.append(test.id)
+                class_tests_by_test[test.id] = rows
             if not_applied_tests:
                 logging.error(f"Avaliações não aplicadas à classe do aluno: {not_applied_tests}")
                 return None
             
             # Buscar datas de aplicação (uma query; agrupar por test_id e pegar menor application)
-            class_tests_by_test = {}
-            for ct in class_tests:
-                if ct.test_id not in class_tests_by_test:
-                    class_tests_by_test[ct.test_id] = []
-                class_tests_by_test[ct.test_id].append(ct)
             tests_with_dates = []
             for test in tests:
                 application_date = None
@@ -1592,12 +1668,20 @@ class EvaluationComparisonService:
             tests_with_dates.sort(key=lambda x: _as_naive_utc(x['application_date']))
             ordered_tests = [item['test'] for item in tests_with_dates]
             
-            # Buscar todos os resultados do aluno nessas avaliações (uma query)
-            results_list = EvaluationResult.query.filter(
-                EvaluationResult.student_id == actual_student_id,
-                EvaluationResult.test_id.in_(test_ids)
-            ).all()
-            all_results = {r.test_id: r for r in results_list}
+            # Resultado do aluno em cada ponto, restrito ao ciclo desse ponto
+            all_results = {}
+            for test in ordered_tests:
+                with pinned_report_cycle(test.instrument_id, test.application_id):
+                    result = cycle_filter_from_request(
+                        EvaluationResult.query.filter(
+                            EvaluationResult.student_id == actual_student_id,
+                            EvaluationResult.test_id == test.instrument_id,
+                        ),
+                        EvaluationResult,
+                        [test.instrument_id],
+                    ).first()
+                if result is not None:
+                    all_results[test.id] = result
             if len(all_results) != len(test_ids):
                 missing = set(test_ids) - set(all_results.keys())
                 logging.warning(f"Aluno {actual_student_id} não completou avaliações: {missing}")
@@ -1800,7 +1884,7 @@ class EvaluationComparisonService:
     def _build_student_comparison_cache(ordered_tests: List[Test], student_id: str) -> Dict[str, Any]:
         """Carrega em lote questões, respostas e disciplinas para todas as avaliações (evita N+1)."""
         from collections import defaultdict
-        test_ids = [t.id for t in ordered_tests]
+        test_ids = [str(getattr(t, "instrument_id", None) or t.id) for t in ordered_tests]
         # Disciplinas por teste
         subject_ids = set()
         for test in ordered_tests:
@@ -1830,7 +1914,8 @@ class EvaluationComparisonService:
         questions_by_key = {}
         for test in ordered_tests:
             tid = str(test.id)
-            order_qids = sorted(tq_by_test.get(tid, []), key=lambda x: (x[0] is None, x[0]))
+            instrument_id = str(getattr(test, "instrument_id", None) or test.id)
+            order_qids = sorted(tq_by_test.get(instrument_id, []), key=lambda x: (x[0] is None, x[0]))
             subjects_in_test = EvaluationComparisonService._extract_subjects_from_test(test)
             for subject_id in subjects_in_test:
                 sid = str(subject_id)
@@ -1841,14 +1926,28 @@ class EvaluationComparisonService:
                         qs.append(q)
                 if qs:
                     questions_by_key[(tid, sid)] = qs
-        # Uma query: todas as respostas do aluno nesses testes
-        student_answers = StudentAnswer.query.filter(
-            StudentAnswer.student_id == student_id,
-            StudentAnswer.test_id.in_(test_ids),
-        ).all()
+        # Respostas do aluno no ciclo de cada ponto
+        from app.services.application_cycle_service import (
+            _request_cycle_args,
+            cycle_filter_from_request,
+            pinned_report_cycle,
+        )
+
+        request_application, request_year = _request_cycle_args()
         student_answers_by_test = defaultdict(list)
-        for sa in student_answers:
-            student_answers_by_test[str(sa.test_id)].append(sa)
+        for test in ordered_tests:
+            instrument_id = str(getattr(test, "instrument_id", None) or test.id)
+            application_id = getattr(test, "application_id", None)
+            query = StudentAnswer.query.filter(
+                StudentAnswer.student_id == student_id,
+                StudentAnswer.test_id == instrument_id,
+            )
+            if application_id or request_application or request_year is not None:
+                with pinned_report_cycle(instrument_id, application_id):
+                    rows = cycle_filter_from_request(query, StudentAnswer, [instrument_id]).all()
+            else:
+                rows = query.all()
+            student_answers_by_test[str(test.id)].extend(rows)
         # Uma query: disciplinas
         subjects_list = Subject.query.filter(Subject.id.in_(subject_ids)).all() if subject_ids else []
         subjects = {str(s.id): s for s in subjects_list}
@@ -1862,6 +1961,33 @@ class EvaluationComparisonService:
             "skill_results": {},
             "skills_by_test_subject": {},
         }
+
+    @staticmethod
+    def _student_answers_for_point(student_id: str, test_id: str, question_ids) -> List[Any]:
+        from app.services.application_cycle_service import cycle_filter_from_request, pinned_report_cycle
+        from app.services.evolution_points_service import _resolve_evolution_point
+
+        from app.services.application_cycle_service import _request_cycle_args
+
+        instrument_id, application_id = _resolve_evolution_point(str(test_id))
+        request_application, request_year = _request_cycle_args()
+        query = StudentAnswer.query.filter(
+            StudentAnswer.test_id == instrument_id,
+            StudentAnswer.student_id == student_id,
+            StudentAnswer.question_id.in_(question_ids),
+        )
+        if not application_id and not request_application and request_year is None:
+            return query.all()
+        with pinned_report_cycle(instrument_id, application_id):
+            return cycle_filter_from_request(
+                StudentAnswer.query.filter(
+                    StudentAnswer.test_id == instrument_id,
+                    StudentAnswer.student_id == student_id,
+                    StudentAnswer.question_id.in_(question_ids),
+                ),
+                StudentAnswer,
+                [instrument_id],
+            ).all()
 
     @staticmethod
     def _get_student_general_comparison(result_1: EvaluationResult, result_2: EvaluationResult) -> Dict[str, Any]:
@@ -2063,11 +2189,9 @@ class EvaluationComparisonService:
                 all_answers = cache["student_answers_by_test"].get(str(test_id), [])
                 student_answers = [a for a in all_answers if a.question_id in question_ids]
             else:
-                student_answers = StudentAnswer.query.filter(
-                    StudentAnswer.test_id == test_id,
-                    StudentAnswer.student_id == student_id,
-                    StudentAnswer.question_id.in_(question_ids),
-                ).all()
+                student_answers = EvaluationComparisonService._student_answers_for_point(
+                    student_id, test_id, question_ids
+                )
             if not student_answers:
                 return None
             questions_by_id = {q.id: q for q in questions}
@@ -2090,7 +2214,7 @@ class EvaluationComparisonService:
             if cache and cache.get("tests"):
                 test = cache["tests"].get(str(test_id))
             else:
-                test = Test.query.get(test_id)
+                test = Test.query.get(_instrument_id(test_id))
             if test and getattr(test, "course", None):
                 try:
                     from app.models.educationStage import EducationStage
@@ -2214,11 +2338,9 @@ class EvaluationComparisonService:
                 all_answers = cache["student_answers_by_test"].get(str(test_id), [])
                 student_answers = [a for a in all_answers if a.question_id in question_ids]
             else:
-                student_answers = StudentAnswer.query.filter(
-                    StudentAnswer.test_id == test_id,
-                    StudentAnswer.student_id == student_id,
-                    StudentAnswer.question_id.in_(question_ids),
-                ).all()
+                student_answers = EvaluationComparisonService._student_answers_for_point(
+                    student_id, test_id, question_ids
+                )
             if not student_answers:
                 return None
             skill_questions_by_id = {q.id: q for q in skill_questions}
@@ -2271,35 +2393,47 @@ class EvaluationComparisonService:
             from app.services.participation_census import campos_participacao
             from app.services.participation_census_shadow import montar_censo_carregado
 
-            ids = [str(item) for item in test_ids if item]
-            if not ids:
+            from app.services.application_cycle_service import cycle_filter_from_request, pinned_report_cycle
+            from app.services.evolution_points_service import _resolve_evolution_point
+
+            raw_ids = [str(item) for item in test_ids if item]
+            if not raw_ids:
                 return None
+            resolved_ids = [_resolve_evolution_point(item) for item in raw_ids]
+            ids = [instrument for instrument, _application in resolved_ids]
+            class_tests = []
+            for instrument, application_id in resolved_ids:
+                query = ClassTest.query.filter(ClassTest.test_id == instrument)
+                if class_ids is not None:
+                    if not class_ids:
+                        continue
+                    query = query.filter(ClassTest.class_id.in_(list(class_ids)))
+                with pinned_report_cycle(instrument, application_id):
+                    class_tests.extend(
+                        cycle_filter_from_request(query, ClassTest, [instrument]).all()
+                    )
             if class_ids is None:
-                class_tests = ClassTest.query.filter(ClassTest.test_id.in_(ids)).all()
                 class_ids = [item.class_id for item in class_tests if item.class_id]
-            else:
-                class_tests = (
-                    ClassTest.query.filter(
-                        ClassTest.test_id.in_(ids),
-                        ClassTest.class_id.in_(list(class_ids)),
-                    ).all()
-                    if class_ids
-                    else []
-                )
             students = (
                 Student.query.filter(Student.class_id.in_(list(class_ids))).all()
                 if class_ids
                 else []
             )
             student_ids = [student.id for student in students]
-            results = (
-                EvaluationResult.query.filter(
-                    EvaluationResult.test_id.in_(ids),
-                    EvaluationResult.student_id.in_(student_ids),
-                ).all()
-                if student_ids
-                else []
-            )
+            results = []
+            if student_ids:
+                for instrument, application_id in resolved_ids:
+                    with pinned_report_cycle(instrument, application_id):
+                        results.extend(
+                            cycle_filter_from_request(
+                                EvaluationResult.query.filter(
+                                    EvaluationResult.test_id == instrument,
+                                    EvaluationResult.student_id.in_(student_ids),
+                                ),
+                                EvaluationResult,
+                                [instrument],
+                            ).all()
+                        )
             censo = montar_censo_carregado(
                 municipio_id=municipio_id,
                 universo=alunos_filtro or "todos",
@@ -2380,8 +2514,17 @@ class EvaluationComparisonService:
                     "participation_rate": campos["percentual_comparecimento"],
                 }
 
+            from app.services.application_cycle_service import cycle_filter_from_request, pinned_report_cycle
+            from app.services.evolution_points_service import _resolve_evolution_point
+
+            test_id, application_id = _resolve_evolution_point(str(test_id))
             if class_ids is None:
-                class_tests = ClassTest.query.filter_by(test_id=test_id).all()
+                with pinned_report_cycle(test_id, application_id):
+                    class_tests = cycle_filter_from_request(
+                        ClassTest.query.filter_by(test_id=test_id),
+                        ClassTest,
+                        [test_id],
+                    ).all()
                 class_ids = [ct.class_id for ct in class_tests if ct.class_id]
             
             if not class_ids:
@@ -2398,9 +2541,10 @@ class EvaluationComparisonService:
                 .with_entities(Student.id)
                 .all()
             ]
-            results = query_evaluation_results_for_class_group(
-                str(test_id), class_ids, base_ids
-            ).all()
+            with pinned_report_cycle(test_id, application_id):
+                results = query_evaluation_results_for_class_group(
+                    str(test_id), class_ids, base_ids
+                ).all()
             results = _dedupe_evaluation_results_by_student(results)
             participating_students = len(results)
             
@@ -2452,8 +2596,17 @@ class EvaluationComparisonService:
                 _campos, por_escola = censo
                 return por_escola
 
+            from app.services.application_cycle_service import cycle_filter_from_request, pinned_report_cycle
+            from app.services.evolution_points_service import _resolve_evolution_point
+
+            test_id, application_id = _resolve_evolution_point(str(test_id))
             if class_ids is None:
-                class_tests = ClassTest.query.filter_by(test_id=test_id).all()
+                with pinned_report_cycle(test_id, application_id):
+                    class_tests = cycle_filter_from_request(
+                        ClassTest.query.filter_by(test_id=test_id),
+                        ClassTest,
+                        [test_id],
+                    ).all()
                 class_ids = [ct.class_id for ct in class_tests if ct.class_id]
             
             if not class_ids:
@@ -2496,9 +2649,10 @@ class EvaluationComparisonService:
                     .with_entities(Student.id)
                     .all()
                 ]
-                results = query_evaluation_results_for_class_group(
-                    str(test_id), class_ids_school, base_ids
-                ).all()
+                with pinned_report_cycle(test_id, application_id):
+                    results = query_evaluation_results_for_class_group(
+                        str(test_id), class_ids_school, base_ids
+                    ).all()
                 results = _dedupe_evaluation_results_by_student(results)
                 participating_students = len(results)
                 

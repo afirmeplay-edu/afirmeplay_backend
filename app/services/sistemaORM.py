@@ -818,15 +818,19 @@ class SistemaORM:
                 question_id = test_question.question_id
                 correct_answer = answer_key.get(question_order, '')
                 
-                # Verificar se já existe resposta
-                existing_answer = StudentAnswer.query.filter_by(
-                    student_id=student_id,
-                    test_id=test_id,
-                    question_id=question_id
-                ).first()
+                from app.services.application_cycle_service import (
+                    bind_answer_cycle,
+                    find_answer,
+                    resolve_write_application_id,
+                )
+                application_id = resolve_write_application_id(str(test_id), str(student_id))
+
+                # Verificar se já existe resposta neste ciclo
+                existing_answer = find_answer(student_id, test_id, question_id, application_id)
                 
                 if existing_answer:
                     # Atualizar resposta existente
+                    bind_answer_cycle(existing_answer, application_id)
                     existing_answer.answer = str(detected_answer)
                     existing_answer.answered_at = datetime.utcnow()
                     student_answer = existing_answer
@@ -835,6 +839,7 @@ class SistemaORM:
                     student_answer = StudentAnswer(
                         student_id=student_id,
                         test_id=test_id,
+                        application_id=application_id,
                         question_id=question_id,
                         answer=str(detected_answer)
                     )

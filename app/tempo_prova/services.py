@@ -211,6 +211,9 @@ def build_tempo_prova_report(
     if aluno_ids:
         query = query.filter(Student.id.in_([str(a) for a in aluno_ids]))
 
+    from app.services.application_cycle_service import scope_query_to_request_cycle
+
+    query = scope_query_to_request_cycle(query, TestSession, test_ids)
     rows = query.all()
 
     grade_name_cache: Dict[str, str] = {}

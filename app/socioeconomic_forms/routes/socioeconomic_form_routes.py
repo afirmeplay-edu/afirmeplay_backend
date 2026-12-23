@@ -756,10 +756,14 @@ def get_my_forms():
             )
         
         # Buscar todos os recipients do usuário
-        recipients = FormRecipient.query.filter_by(
-            user_id=user['id']
-        ).join(Form).filter(
-            Form.is_active == True
+        from app.socioeconomic_forms.services.filter_utils import apply_form_year_filter
+
+        recipients = apply_form_year_filter(
+            FormRecipient.query.filter_by(
+                user_id=user['id']
+            ).join(Form).filter(
+                Form.is_active == True
+            )
         ).all()
         
         # Filtrar por deadline (se houver)

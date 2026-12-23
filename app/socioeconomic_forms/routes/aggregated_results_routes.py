@@ -15,6 +15,17 @@ logger = logging.getLogger(__name__)
 bp = Blueprint('socioeconomic_aggregated_results', __name__, url_prefix='/forms/aggregated')
 
 
+@bp.before_request
+def _validar_ano_letivo():
+    from app.services.application_cycle_service import CycleResolutionError, request_filter_year
+
+    try:
+        request_filter_year()
+    except CycleResolutionError as exc:
+        return jsonify(exc.payload), exc.status
+    return None
+
+
 @bp.route('/results/indices', methods=['GET'])
 @jwt_required()
 def get_aggregated_indices():

@@ -87,5 +87,9 @@ def resumo_tempo_prova():
     except ValueError as ve:
         return jsonify({"error": str(ve)}), 400
     except Exception as e:
+        from app.services.application_cycle_service import CycleResolutionError
+
+        if isinstance(e, CycleResolutionError):
+            return jsonify(e.payload), e.status
         logging.exception("Erro em /tempo-prova/resumo: %s", e)
         return jsonify({"error": "Erro ao calcular relatório de tempo de prova"}), 500

@@ -4927,14 +4927,21 @@ def save_evaluation_correction(evaluation_id):
             manual_points = question_data.get('manualPoints')
             feedback = question_data.get('feedback', '')
 
-            # Buscar resposta do aluno
-            answer = StudentAnswer.query.filter_by(
-                student_id=session.student_id,
-                test_id=session.test_id,
-                question_id=question_id
-            ).first()
+            # Buscar resposta do aluno neste ciclo
+            from app.services.application_cycle_service import (
+                bind_answer_cycle,
+                bind_row_cycle,
+                find_answer,
+                resolve_write_application_id,
+            )
+            application_id = getattr(session, "application_id", None) or resolve_write_application_id(
+                str(session.test_id), str(session.student_id)
+            )
+            bind_row_cycle(session, application_id)
+            answer = find_answer(session.student_id, session.test_id, question_id, application_id)
 
             if answer:
+                bind_answer_cycle(answer, application_id)
                 answer.manual_score = manual_points
                 answer.feedback = feedback
                 answer.corrected_by = user['id']
@@ -5008,14 +5015,21 @@ def finish_evaluation_correction(evaluation_id):
             manual_points = question_data.get('manualPoints')
             feedback = question_data.get('feedback', '')
 
-            # Buscar resposta do aluno
-            answer = StudentAnswer.query.filter_by(
-                student_id=session.student_id,
-                test_id=session.test_id,
-                question_id=question_id
-            ).first()
+            # Buscar resposta do aluno neste ciclo
+            from app.services.application_cycle_service import (
+                bind_answer_cycle,
+                bind_row_cycle,
+                find_answer,
+                resolve_write_application_id,
+            )
+            application_id = getattr(session, "application_id", None) or resolve_write_application_id(
+                str(session.test_id), str(session.student_id)
+            )
+            bind_row_cycle(session, application_id)
+            answer = find_answer(session.student_id, session.test_id, question_id, application_id)
 
             if answer:
+                bind_answer_cycle(answer, application_id)
                 answer.manual_score = manual_points
                 answer.feedback = feedback
                 answer.corrected_by = user['id']
@@ -5269,14 +5283,17 @@ def manual_correction(test_id):
                 return jsonify({"error": "Aluno não encontrado"}), 404
             actual_student_id = student_id
             
-        answer = StudentAnswer.query.filter_by(
-            test_id=test_id,
-            student_id=actual_student_id,
-            question_id=question_id
-        ).first()
+        from app.services.application_cycle_service import (
+            bind_answer_cycle,
+            find_answer,
+            resolve_write_application_id,
+        )
+        application_id = resolve_write_application_id(str(test_id), str(actual_student_id))
+        answer = find_answer(actual_student_id, test_id, question_id, application_id)
         
         if not answer:
             return jsonify({"error": "Resposta não encontrada"}), 404
+        bind_answer_cycle(answer, application_id)
             
         # Verificar se a questão é dissertativa
         question = Question.query.get(question_id)
@@ -5568,15 +5585,18 @@ def batch_correction(test_id):
                         continue
                     actual_student_id = student_id
                     
-                answer = StudentAnswer.query.filter_by(
-                    test_id=test_id,
-                    student_id=actual_student_id,
-                    question_id=question_id
-                ).first()
+                from app.services.application_cycle_service import (
+                    bind_answer_cycle,
+                    find_answer,
+                    resolve_write_application_id,
+                )
+                application_id = resolve_write_application_id(str(test_id), str(actual_student_id))
+                answer = find_answer(actual_student_id, test_id, question_id, application_id)
                 
                 if not answer:
                     errors.append(f"Resposta não encontrada para aluno {student_id}, questão {question_id}")
                     continue
+                bind_answer_cycle(answer, application_id)
                     
                 # Verificar se a questão é dissertativa
                 question = Question.query.get(question_id)
@@ -8889,6 +8909,10 @@ def listar_alunos_evolucao():
         }), 200
 
     except Exception as e:
+        from app.services.application_cycle_service import CycleResolutionError
+
+        if isinstance(e, CycleResolutionError):
+            return jsonify(e.payload), e.status
         logging.error(f"Erro ao listar alunos para Evolução: {str(e)}", exc_info=True)
         return jsonify({"error": "Erro ao listar evolução dos alunos", "details": str(e)}), 500
 

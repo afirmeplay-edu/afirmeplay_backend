@@ -1490,21 +1490,43 @@ class SubjectiveEvaluationService:
         return EvaluationCalculator.get_classification_legend(course_name, subject_name)
 
     @staticmethod
-    def _get_or_create_synthetic_session(test_id: str, student_id: str) -> TestSession:
+    def _subjective_cycle(subjective_test: SubjectiveTest):
+        from app.services.application_cycle_service import (
+            get_or_create_test_application,
+            suggested_year,
+            year_from_iso,
+        )
+
+        reference_date = subjective_test.application_date or datetime.utcnow().date()
+        cycle_year = year_from_iso(reference_date) or suggested_year()
+        cycle, _created = get_or_create_test_application(
+            str(subjective_test.shadow_test_id), cycle_year
+        )
+        return cycle
+
+    @staticmethod
+    def _get_or_create_synthetic_session(test_id: str, student_id: str, application_id: Optional[str] = None) -> TestSession:
         """
         TestSession "sintética": não representa uma sessão online real (não existe nesse
         fluxo — o aluno não responde online). Serve apenas para satisfazer
         EvaluationResult.session_id (FK obrigatória) e reaproveitar o pipeline de
         relatórios existente sem duplicar lógica.
         """
+        from app.services.application_cycle_service import bind_row_cycle, session_query_for_cycle
+
         session = (
-            TestSession.query.filter_by(test_id=test_id, student_id=student_id)
+            session_query_for_cycle(student_id, test_id, application_id)
             .order_by(TestSession.created_at.desc())
             .first()
         )
         if session:
+            bind_row_cycle(session, application_id)
             return session
-        session = TestSession(student_id=student_id, test_id=test_id)
+        session = TestSession(
+            student_id=student_id,
+            test_id=test_id,
+            application_id=application_id,
+        )
         session.status = 'corrigida'
         db.session.add(session)
         db.session.flush()
@@ -1644,11 +1666,16 @@ class SubjectiveEvaluationService:
                 return None
             shadow_test_id = subjective_test.shadow_test_id
 
+            from app.services.application_cycle_service import bind_row_cycle, find_evaluation_result
+
+            cycle = SubjectiveEvaluationService._subjective_cycle(subjective_test)
+            application_id = str(cycle.id) if cycle is not None else None
+
             presence = SubjectivePresence.query.filter_by(
                 subjective_test_id=subjective_test_id, student_id=student_id
             ).first()
             if presence and not presence.present:
-                existing = EvaluationResult.query.filter_by(test_id=shadow_test_id, student_id=student_id).first()
+                existing = find_evaluation_result(student_id, shadow_test_id, application_id)
                 if existing:
                     db.session.delete(existing)
                     db.session.commit()
@@ -1663,7 +1690,9 @@ class SubjectiveEvaluationService:
             correct_equivalent_count = computed["correct_answers"]
             score_percentage = computed["score_percentage"]
 
-            session = SubjectiveEvaluationService._get_or_create_synthetic_session(shadow_test_id, student_id)
+            session = SubjectiveEvaluationService._get_or_create_synthetic_session(
+                shadow_test_id, student_id, application_id
+            )
             session.total_questions = total_questions
             session.correct_answers = correct_equivalent_count
             session.score = score_percentage
@@ -1677,8 +1706,9 @@ class SubjectiveEvaluationService:
             student_obj = Student.query.get(student_id)
             placement = build_placement_snapshots_from_student(student_obj) if student_obj else {}
 
-            existing_result = EvaluationResult.query.filter_by(test_id=shadow_test_id, student_id=student_id).first()
+            existing_result = find_evaluation_result(student_id, shadow_test_id, application_id)
             if existing_result:
+                bind_row_cycle(existing_result, application_id)
                 existing_result.correct_answers = correct_equivalent_count
                 existing_result.total_questions = total_questions
                 existing_result.score_percentage = score_percentage
@@ -1695,6 +1725,7 @@ class SubjectiveEvaluationService:
             else:
                 evaluation_result = EvaluationResult(
                     test_id=shadow_test_id,
+                    application_id=application_id,
                     student_id=student_id,
                     session_id=session.id,
                     correct_answers=correct_equivalent_count,

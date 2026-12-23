@@ -54,9 +54,21 @@ def obter_alunos(
         .filter(_filtros_avaliacao_permitida())
         .filter(Student.class_id == Class.id)
     )
-    from app.services.application_cycle_service import apply_class_test_year_filter
+    from sqlalchemy import or_
+    from app.services.application_cycle_service import (
+        apply_class_test_year_filter,
+        scope_query_to_request_cycle,
+    )
 
     query = apply_class_test_year_filter(query)
+    query = query.filter(
+        or_(
+            TestSession.application_id == ClassTest.application_id,
+            TestSession.application_id.is_(None),
+            ClassTest.application_id.is_(None),
+        )
+    )
+    query = scope_query_to_request_cycle(query, TestSession, avaliacao_ids)
     if escola_ids:
         query = query.filter(School.id.in_([str(e) for e in escola_ids]))
     if serie_ids:

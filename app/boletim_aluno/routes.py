@@ -147,5 +147,9 @@ def resumo_boletim():
     except ValueError as ve:
         return jsonify({"error": str(ve)}), 400
     except Exception as e:
+        from app.services.application_cycle_service import CycleResolutionError
+
+        if isinstance(e, CycleResolutionError):
+            return jsonify(e.payload), e.status
         logger.exception("Erro em /boletim-aluno/resumo: %s", e)
         return jsonify({"error": "Erro ao calcular o boletim do aluno"}), 500

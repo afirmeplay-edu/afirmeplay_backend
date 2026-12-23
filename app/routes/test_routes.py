@@ -4052,14 +4052,18 @@ def comparar_avaliacoes():
         except ValueError as ve:
             return jsonify({"error": str(ve)}), 400
         
-        # Buscar todas as avaliações para verificar se existem
+        # Buscar todas as avaliações para verificar se existem.
+        # Cada id pode ser a prova ou o ciclo anual dessa prova.
+        from app.services.evolution_points_service import (
+            comparison_uses_cycles,
+            point_has_results,
+            resolve_comparison_tests,
+        )
+
         query_start = time.time()
-        tests = Test.query.filter(Test.id.in_(test_ids)).all()
+        tests, missing_test_ids, resolved_points = resolve_comparison_tests(test_ids)
         query_time = time.time() - query_start
         print(f"[COMPARE] Query de Test concluída - {len(tests)} avaliações encontradas - Tempo query: {query_time:.2f}s - Tempo total: {time.time() - start_time:.2f}s")
-        
-        found_test_ids = {test.id for test in tests}
-        missing_test_ids = set(test_ids) - found_test_ids
         
         if missing_test_ids:
             return jsonify({"error": f"Avaliações não encontradas: {list(missing_test_ids)}"}), 404
@@ -4141,16 +4145,8 @@ def comparar_avaliacoes():
         
         # Verificar se todas as avaliações têm resultados calculados
         results_check_start = time.time()
-        from app.models.evaluationResult import EvaluationResult
         for test_id in test_ids:
-            from app.services.application_cycle_service import cycle_filter_from_request
-
-            results = cycle_filter_from_request(
-                EvaluationResult.query.filter_by(test_id=test_id),
-                EvaluationResult,
-                [str(test_id)],
-            ).all()
-            if not results:
+            if not point_has_results(str(test_id)):
                 return jsonify({"error": f"Avaliação {test_id} não possui resultados calculados"}), 400
         
         results_check_time = time.time() - results_check_start
@@ -4226,7 +4222,7 @@ def comparar_avaliacoes():
             escopo_calculo=escopo_calculo,
             nivel_granularidade=nivel,
             filtros_aplicados=filtros_aplicados,
-            grupos=points if points_need_merge(points) else None,
+            grupos=points if (points_need_merge(points) or comparison_uses_cycles(resolved_points)) else None,
             nomes=point_names,
             alunos_filtro=alunos_filtro,
             parear=alunos_informado,
@@ -4247,6 +4243,10 @@ def comparar_avaliacoes():
     except ValueError as ve:
         return jsonify({"error": str(ve)}), 400
     except Exception as e:
+        from app.services.application_cycle_service import CycleResolutionError
+
+        if isinstance(e, CycleResolutionError):
+            return jsonify(e.payload), e.status
         test_ids_for_log = test_ids if 'test_ids' in locals() else 'N/A'
         logging.error(f"Erro ao comparar avaliações {test_ids_for_log}: {str(e)}", exc_info=True)
         return jsonify({"error": "Erro ao comparar avaliações", "details": str(e)}), 500
@@ -4283,21 +4283,14 @@ def comparar_avaliacoes_por_grupos():
         except ValueError as ve:
             return jsonify({"error": str(ve)}), 400
 
-        tests = Test.query.filter(Test.id.in_(test_ids)).all()
-        found = {t.id for t in tests}
-        missing = set(test_ids) - found
+        from app.services.evolution_points_service import point_has_results, resolve_comparison_tests
+
+        tests, missing, _resolved_points = resolve_comparison_tests(test_ids)
         if missing:
             return jsonify({"error": f"Avaliações não encontradas: {list(missing)}"}), 404
 
-        from app.models.evaluationResult import EvaluationResult
         for test_id in test_ids:
-            from app.services.application_cycle_service import cycle_filter_from_request
-
-            if not cycle_filter_from_request(
-                EvaluationResult.query.filter_by(test_id=test_id),
-                EvaluationResult,
-                [str(test_id)],
-            ).first():
+            if not point_has_results(str(test_id)):
                 return jsonify({"error": f"Avaliação {test_id} não possui resultados calculados"}), 400
 
         from app.models.city import City
@@ -4385,6 +4378,10 @@ def comparar_avaliacoes_por_grupos():
     except ValueError as ve:
         return jsonify({"error": str(ve)}), 400
     except Exception as e:
+        from app.services.application_cycle_service import CycleResolutionError
+
+        if isinstance(e, CycleResolutionError):
+            return jsonify(e.payload), e.status
         logging.error("Erro em /test/compare-groups: %s", e, exc_info=True)
         return jsonify({"error": "Erro ao comparar por grupos", "details": str(e)}), 500
 
@@ -4428,9 +4425,12 @@ def export_evolution_excel():
         point_names = resolve_point_names(data, len(points))
         
         # Buscar todas as avaliações para verificar se existem
-        tests = Test.query.filter(Test.id.in_(test_ids)).all()
-        found_test_ids = {test.id for test in tests}
-        missing_test_ids = set(test_ids) - found_test_ids
+        from app.services.evolution_points_service import (
+            comparison_uses_cycles,
+            resolve_comparison_tests,
+        )
+
+        tests, missing_test_ids, resolved_points = resolve_comparison_tests(test_ids)
         
         if missing_test_ids:
             return jsonify({"error": f"Avaliações não encontradas: {list(missing_test_ids)}"}), 404
@@ -4514,7 +4514,7 @@ def export_evolution_excel():
             escopo_calculo=escopo_calculo,
             nivel_granularidade=nivel,
             filtros_aplicados=filtros_aplicados,
-            grupos=points if points_need_merge(points) else None,
+            grupos=points if (points_need_merge(points) or comparison_uses_cycles(resolved_points)) else None,
             nomes=point_names,
         )
         
@@ -4537,6 +4537,10 @@ def export_evolution_excel():
     except ValueError as e:
         return jsonify({"error": str(e)}), 400
     except Exception as e:
+        from app.services.application_cycle_service import CycleResolutionError
+
+        if isinstance(e, CycleResolutionError):
+            return jsonify(e.payload), e.status
         test_ids_for_log = test_ids if 'test_ids' in locals() else 'N/A'
         logging.error(f"Erro ao exportar relatório Excel {test_ids_for_log}: {str(e)}", exc_info=True)
         return jsonify({"error": "Erro ao exportar relatório Excel", "details": str(e)}), 500
@@ -4994,9 +4998,9 @@ def comparar_avaliacoes_aluno(student_id):
             return jsonify({"error": "IDs de avaliações duplicados encontrados"}), 400
         
         # Buscar todas as avaliações para verificar se existem
-        tests = Test.query.filter(Test.id.in_(test_ids)).all()
-        found_test_ids = {test.id for test in tests}
-        missing_test_ids = set(test_ids) - found_test_ids
+        from app.services.evolution_points_service import resolve_comparison_tests
+
+        tests, missing_test_ids, resolved_points = resolve_comparison_tests(test_ids)
         
         if missing_test_ids:
             return jsonify({"error": f"Avaliações não encontradas: {list(missing_test_ids)}"}), 404
@@ -5041,25 +5045,36 @@ def comparar_avaliacoes_aluno(student_id):
                 return jsonify({"error": "Você só pode comparar avaliações de alunos do seu município"}), 403
         
         # Verificar se todas as avaliações foram aplicadas à classe do aluno
-        class_tests = ClassTest.query.filter_by(class_id=student_obj.class_id).all()
-        applied_test_ids = {ct.test_id for ct in class_tests}
-        
-        not_applied_tests = set(test_ids) - applied_test_ids
+        from app.services.application_cycle_service import cycle_filter_from_request, pinned_report_cycle
+        from app.models.evaluationResult import EvaluationResult
+
+        not_applied_tests = []
+        incomplete_tests = []
+        for raw_id in test_ids:
+            instrument_id, application_id = resolved_points.get(str(raw_id), (str(raw_id), None))
+            with pinned_report_cycle(instrument_id, application_id):
+                applied = cycle_filter_from_request(
+                    ClassTest.query.filter_by(class_id=student_obj.class_id, test_id=instrument_id),
+                    ClassTest,
+                    [instrument_id],
+                ).first()
+                result = cycle_filter_from_request(
+                    EvaluationResult.query.filter_by(
+                        test_id=instrument_id,
+                        student_id=actual_student_id,
+                    ),
+                    EvaluationResult,
+                    [instrument_id],
+                ).first()
+            if not applied:
+                not_applied_tests.append(raw_id)
+            elif not result:
+                incomplete_tests.append(raw_id)
+
         if not_applied_tests:
             return jsonify({"error": f"Avaliações não aplicadas à classe do aluno: {list(not_applied_tests)}"}), 400
         
         # Verificar se o aluno completou todas as avaliações
-        from app.models.evaluationResult import EvaluationResult
-        incomplete_tests = []
-        for test_id in test_ids:
-            result = EvaluationResult.query.filter_by(
-                test_id=test_id,
-                student_id=actual_student_id
-            ).first()
-            
-            if not result:
-                incomplete_tests.append(test_id)
-        
         if incomplete_tests:
             return jsonify({"error": f"Aluno não completou as seguintes avaliações: {incomplete_tests}"}), 400
         
@@ -5072,6 +5087,10 @@ def comparar_avaliacoes_aluno(student_id):
         return jsonify(comparison_result), 200
         
     except Exception as e:
+        from app.services.application_cycle_service import CycleResolutionError
+
+        if isinstance(e, CycleResolutionError):
+            return jsonify(e.payload), e.status
         test_ids_for_log = test_ids if 'test_ids' in locals() else 'N/A'
         logging.error(f"Erro ao comparar avaliações do aluno {student_id} {test_ids_for_log}: {str(e)}", exc_info=True)
         return jsonify({"error": "Erro ao comparar avaliações do aluno", "details": str(e)}), 500

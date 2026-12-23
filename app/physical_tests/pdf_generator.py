@@ -1913,15 +1913,19 @@ class PhysicalTestPDFGenerator:
                 # Salvar resposta do aluno
                 from app.models.studentAnswer import StudentAnswer
                 
-                # Verificar se já existe resposta para esta questão
-                existing_answer = StudentAnswer.query.filter_by(
-                    test_id=test_id,
-                    student_id=student_id,
-                    question_id=question_id
-                ).first()
+                from app.services.application_cycle_service import (
+                    bind_answer_cycle,
+                    find_answer,
+                    resolve_write_application_id,
+                )
+                application_id = resolve_write_application_id(str(test_id), str(student_id))
+
+                # Verificar se já existe resposta para esta questão neste ciclo
+                existing_answer = find_answer(student_id, test_id, question_id, application_id)
                 
                 if existing_answer:
                     # Atualizar resposta existente
+                    bind_answer_cycle(existing_answer, application_id)
                     existing_answer.answer = detected_answer
                     existing_answer.is_correct = is_correct
                     print(f"  🔄 Resposta atualizada para questão {sequential_idx} (order={question_order})")
@@ -1930,6 +1934,7 @@ class PhysicalTestPDFGenerator:
                     student_answer = StudentAnswer(
                         test_id=test_id,
                         student_id=student_id,
+                        application_id=application_id,
                         question_id=question_id,
                         answer=detected_answer,
                         is_correct=is_correct
@@ -3195,21 +3200,26 @@ class PhysicalTestPDFGenerator:
             
             # Salvar respostas do aluno
             for question_id, answer in student_answers.items():
-                # Verificar se já existe resposta
-                existing_answer = StudentAnswer.query.filter_by(
-                    test_id=test_id,
-                    student_id=student_id,
-                    question_id=question_id
-                ).first()
+                from app.services.application_cycle_service import (
+                    bind_answer_cycle,
+                    find_answer,
+                    resolve_write_application_id,
+                )
+                application_id = resolve_write_application_id(str(test_id), str(student_id))
+
+                # Verificar se já existe resposta neste ciclo
+                existing_answer = find_answer(student_id, test_id, question_id, application_id)
                 
                 if existing_answer:
                     # Atualizar resposta existente
+                    bind_answer_cycle(existing_answer, application_id)
                     existing_answer.answer = answer
                 else:
                     # Criar nova resposta
                     new_answer = StudentAnswer(
                         test_id=test_id,
                         student_id=student_id,
+                        application_id=application_id,
                         question_id=question_id,
                         answer=answer
                     )
@@ -3440,21 +3450,26 @@ class PhysicalTestPDFGenerator:
             
             # 8. Salvar respostas do aluno
             for question_id, answer in student_answers.items():
-                # Verificar se já existe resposta
-                existing_answer = StudentAnswer.query.filter_by(
-                    test_id=test_id,
-                    student_id=student_id,
-                    question_id=question_id
-                ).first()
+                from app.services.application_cycle_service import (
+                    bind_answer_cycle,
+                    find_answer,
+                    resolve_write_application_id,
+                )
+                application_id = resolve_write_application_id(str(test_id), str(student_id))
+
+                # Verificar se já existe resposta neste ciclo
+                existing_answer = find_answer(student_id, test_id, question_id, application_id)
                 
                 if existing_answer:
                     # Atualizar resposta existente
+                    bind_answer_cycle(existing_answer, application_id)
                     existing_answer.answer = answer
                 else:
                     # Criar nova resposta
                     new_answer = StudentAnswer(
                         test_id=test_id,
                         student_id=student_id,
+                        application_id=application_id,
                         question_id=question_id,
                         answer=answer
                     )
@@ -7785,14 +7800,17 @@ class PhysicalTestPDFGenerator:
                         is_correct = (resposta_detectada == resposta_correta)
                         
                         # Verificar se já existe resposta para esta questão
-                        existing_answer = StudentAnswer.query.filter_by(
-                            student_id=student_id,
-                            test_id=test_id,
-                            question_id=question_id
-                        ).first()
+                        from app.services.application_cycle_service import (
+                            bind_answer_cycle,
+                            find_answer,
+                            resolve_write_application_id,
+                        )
+                        application_id = resolve_write_application_id(str(test_id), str(student_id))
+                        existing_answer = find_answer(student_id, test_id, question_id, application_id)
                         
                         if existing_answer:
                             # Atualizar resposta existente
+                            bind_answer_cycle(existing_answer, application_id)
                             existing_answer.answer = resposta_detectada
                             existing_answer.is_correct = is_correct
                             existing_answer.updated_at = datetime.now()
@@ -7802,6 +7820,7 @@ class PhysicalTestPDFGenerator:
                             new_answer = StudentAnswer(
                                 student_id=student_id,
                                 test_id=test_id,
+                                application_id=application_id,
                                 question_id=question_id,
                                 answer=resposta_detectada,
                                 is_correct=is_correct,
@@ -7812,13 +7831,17 @@ class PhysicalTestPDFGenerator:
                             print(f"  📝 Nova resposta questão {questao_num}: {resposta_detectada} (correta: {is_correct})")
             
             # Salvar resultado geral na tabela EvaluationResult
-            existing_result = EvaluationResult.query.filter_by(
-                test_id=test_id,
-                student_id=student_id
-            ).first()
+            from app.services.application_cycle_service import (
+                bind_row_cycle,
+                find_evaluation_result,
+                resolve_write_application_id,
+            )
+            application_id = resolve_write_application_id(str(test_id), str(student_id))
+            existing_result = find_evaluation_result(student_id, test_id, application_id)
             
             if existing_result:
                 # Atualizar resultado existente
+                bind_row_cycle(existing_result, application_id)
                 existing_result.correct_answers = acertos
                 existing_result.total_questions = total_questoes
                 existing_result.score_percentage = score_percentage
@@ -7833,6 +7856,7 @@ class PhysicalTestPDFGenerator:
                 new_result = EvaluationResult(
                     student_id=student_id,
                     test_id=test_id,
+                    application_id=application_id,
                     correct_answers=acertos,
                     total_questions=total_questoes,
                     score_percentage=score_percentage,

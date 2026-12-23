@@ -98,7 +98,16 @@ def _min_application_by_test(test_ids: List[str]) -> Dict[str, datetime]:
     if not test_ids:
         return {}
     out: Dict[str, datetime] = {}
-    class_tests = ClassTest.query.filter(ClassTest.test_id.in_(test_ids)).all()
+    from app.services.application_cycle_service import (
+        _request_cycle_args,
+        scope_query_to_request_cycle,
+    )
+
+    class_query = ClassTest.query.filter(ClassTest.test_id.in_(test_ids))
+    application_id, year = _request_cycle_args()
+    if application_id is not None or year is not None:
+        class_query = scope_query_to_request_cycle(class_query, ClassTest, test_ids)
+    class_tests = class_query.all()
     for ct in class_tests:
         parsed = _safe_parse_dt(ct.application) if ct.application else None
         if parsed is None:
@@ -143,9 +152,14 @@ class StudentEvolutionService:
         if not students_list:
             return {"students": [], "pagination": _paginate([], page, per_page)[1]}
 
+        from app.services.application_cycle_service import scope_query_to_request_cycle
+
         student_ids = [s.id for s in students_list]
-        raw_results = EvaluationResult.query.filter(
-            EvaluationResult.student_id.in_(student_ids)
+        raw_results = scope_query_to_request_cycle(
+            EvaluationResult.query.filter(
+                EvaluationResult.student_id.in_(student_ids)
+            ),
+            EvaluationResult,
         ).all()
         results = _dedupe_results_by_student_instrument(raw_results, "test_id")
 
@@ -204,7 +218,16 @@ class StudentEvolutionService:
         student: Student,
         timeline: List[Tuple[Test, datetime, EvaluationResult]],
     ) -> Dict[str, Any]:
-        ordered_tests = [t for t, _, _ in timeline]
+        from app.services.evaluation_comparison_service import _ComparisonPoint
+
+        ordered_tests = [
+            _ComparisonPoint(
+                t,
+                str(getattr(r, "application_id", None) or t.id),
+                getattr(r, "application_id", None),
+            )
+            for t, _, r in timeline
+        ]
         results_by_test = {
             str(getattr(r, "application_id", None) or r.id): r for _, _, r in timeline
         }
@@ -304,10 +327,19 @@ class StudentEvolutionService:
         if not students_list:
             return {"students": [], "pagination": _paginate([], page, per_page)[1]}
 
+        from app.services.application_cycle_service import (
+            _request_cycle_args,
+            scope_answer_sheet_results_for_request,
+        )
+
         student_ids = [s.id for s in students_list]
-        raw_results = AnswerSheetResult.query.filter(
+        raw_query = AnswerSheetResult.query.filter(
             AnswerSheetResult.student_id.in_(student_ids)
-        ).all()
+        )
+        application_id, year = _request_cycle_args()
+        if application_id is not None or year is not None:
+            raw_query = scope_answer_sheet_results_for_request(raw_query, AnswerSheetResult)
+        raw_results = raw_query.all()
         participating = [r for r in raw_results if _participating_answer_sheet_result(r)]
         results = _dedupe_results_by_student_instrument(participating, "gabarito_id")
 

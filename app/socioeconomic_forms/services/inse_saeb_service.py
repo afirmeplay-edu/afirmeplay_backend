@@ -377,15 +377,18 @@ def _carregar_desempenho_avaliacao(
             course_name = _course_name_for_test(test)
         return disciplinas_info, {}, [], course_name, has_mat
 
+    from app.services.application_cycle_service import scope_query_to_request_cycle
+
     sid_list = [str(getattr(s, "id", "")) for s in roster if getattr(s, "id", None)]
-    raw_results = (
+    raw_results = scope_query_to_request_cycle(
         EvaluationResult.query.options(joinedload(EvaluationResult.student))
         .filter(
             EvaluationResult.test_id == str(avaliacao_id),
             EvaluationResult.student_id.in_(sid_list),
-        )
-        .all()
-    )
+        ),
+        EvaluationResult,
+        [str(avaliacao_id)],
+    ).all()
     validos = resultados_validos(
         [avaliacao_id],
         roster,

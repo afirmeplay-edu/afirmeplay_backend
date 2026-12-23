@@ -36,6 +36,14 @@ As rotas de opções de filtro também leem `ano`. Com o ano informado, a lista 
 
 Na evolução, cada ponto traz `application_id`, `test_id` e `year`. O `id` do ponto passa a ser o `application_id`.
 
+Mapa de questões, boletim do aluno, tempo de prova, evolução por aluno e INSE x avaliação também recortam o cálculo pelo `ano`.
+
+O comparativo (`POST /test/compare`, `/test/compare-groups`, exportação e `/test/student/<student_id>/compare`) aceita em `test_ids` o `id` do ciclo devolvido por `/evaluation-results/evolucao/avaliacoes` ou o `test_id` da prova. Quando o ponto é um ciclo, esse ciclo prevalece sobre o `ano` da requisição.
+
+No relatório unificado, `ano` continua sendo o ano da leitura. O ano letivo vai em `ano_letivo`.
+
+Formulários socioeconômicos e PNEERQ usam o ano do primeiro envio do formulário (`form_recipients.sent_at`) e, sem envio, o ano de criação. `print_cover_year` não é usado.
+
 ## Mobile
 
 Incluir `application_id` em:

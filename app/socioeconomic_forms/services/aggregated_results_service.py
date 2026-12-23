@@ -367,10 +367,13 @@ class AggregatedResultsService:
             list: Lista de objetos Form
         """
         # Buscar formulários ativos de alunos
+        from app.socioeconomic_forms.services.filter_utils import apply_form_year_filter
+
         query = Form.query.filter(
             Form.is_active == True,
             Form.form_type.in_(['aluno-jovem', 'aluno-velho'])
         )
+        query = apply_form_year_filter(query)
         
         # Agora precisamos filtrar formulários que foram aplicados no escopo
         # Um formulário se aplica ao escopo se:

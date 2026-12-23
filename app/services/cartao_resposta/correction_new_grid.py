@@ -4871,6 +4871,12 @@ class AnswerSheetCorrectionNewGrid:
                 questions_by_index[idx] = tq
             
             saved_answers = []
+            from app.services.application_cycle_service import (
+                bind_answer_cycle,
+                find_answer,
+                resolve_write_application_id,
+            )
+            application_id = resolve_write_application_id(str(test_id), str(student_id))
             
             for q_num, detected_answer in respostas_detectadas.items():
                 if q_num not in questions_by_index:
@@ -4885,15 +4891,12 @@ class AnswerSheetCorrectionNewGrid:
                 if detected_answer and correct_answer:
                     is_correct = (detected_answer.upper() == correct_answer.upper())
                 
-                # Verificar se já existe resposta
-                existing_answer = StudentAnswer.query.filter_by(
-                    student_id=student_id,
-                    test_id=test_id,
-                    question_id=question_id
-                ).first()
+                # Verificar se já existe resposta neste ciclo
+                existing_answer = find_answer(student_id, test_id, question_id, application_id)
                 
                 if existing_answer:
                     # Atualizar resposta existente
+                    bind_answer_cycle(existing_answer, application_id)
                     existing_answer.answer = detected_answer if detected_answer else ''
                     existing_answer.is_correct = is_correct
                     existing_answer.answered_at = datetime.utcnow()
@@ -4903,6 +4906,7 @@ class AnswerSheetCorrectionNewGrid:
                     student_answer = StudentAnswer(
                         student_id=student_id,
                         test_id=test_id,
+                        application_id=application_id,
                         question_id=question_id,
                         answer=detected_answer if detected_answer else '',
                         is_correct=is_correct
@@ -4942,16 +4946,23 @@ class AnswerSheetCorrectionNewGrid:
         """
         try:
             from app.models.testSession import TestSession
+            from app.services.application_cycle_service import (
+                bind_row_cycle,
+                resolve_write_application_id,
+                session_query_for_cycle,
+            )
+
+            application_id = resolve_write_application_id(str(test_id), str(student_id))
             
-            # Verificar se já existe uma sessão para esta correção física
-            existing_session = TestSession.query.filter_by(
-                test_id=test_id,
-                student_id=student_id,
-                status='corrigida',
-                user_agent='Physical Test Correction (NewGrid)'
+            # Verificar se já existe uma sessão para esta correção física neste ciclo
+            existing_session = session_query_for_cycle(student_id, test_id, application_id).filter(
+                TestSession.status == 'corrigida',
+                TestSession.user_agent == 'Physical Test Correction (NewGrid)',
             ).first()
             
             if existing_session:
+                bind_row_cycle(existing_session, application_id)
+                db.session.commit()
                 self.logger.info(f"Sessão existente encontrada: {existing_session.id}")
                 return existing_session.id
             
@@ -4960,6 +4971,7 @@ class AnswerSheetCorrectionNewGrid:
                 id=str(uuid.uuid4()),
                 student_id=student_id,
                 test_id=test_id,
+                application_id=application_id,
                 time_limit_minutes=None,
                 ip_address=None,
                 user_agent='Physical Test Correction (NewGrid)',
@@ -5214,11 +5226,23 @@ class AnswerSheetCorrectionNewGrid:
         try:
             from app.models.physicalTestForm import PhysicalTestForm
             
-            # Buscar formulário físico do aluno para esta prova
-            form = PhysicalTestForm.query.filter_by(
+            from app.services.application_cycle_service import (
+                bind_row_cycle,
+                resolve_write_application_id,
+            )
+
+            application_id = resolve_write_application_id(str(test_id), str(student_id))
+            form_query = PhysicalTestForm.query.filter_by(
                 test_id=test_id,
                 student_id=student_id
-            ).first()
+            )
+            if application_id and hasattr(PhysicalTestForm, "application_id"):
+                form = form_query.filter(PhysicalTestForm.application_id == str(application_id)).first()
+                if form is None:
+                    form = form_query.filter(PhysicalTestForm.application_id.is_(None)).first()
+                    bind_row_cycle(form, application_id)
+            else:
+                form = form_query.first()
             
             if not form:
                 self.logger.warning(f"Formulário físico não encontrado para test_id={test_id}, student_id={student_id}")

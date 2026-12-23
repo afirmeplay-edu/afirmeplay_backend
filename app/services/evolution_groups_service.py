@@ -230,15 +230,29 @@ class EvolutionGroupsService:
             if len(test_ids) < 2:
                 return None
 
-            tests = Test.query.filter(Test.id.in_(test_ids)).all()
-            if len(tests) != len(test_ids):
+            from app.services.evolution_points_service import (
+                comparison_uses_cycles,
+                resolve_comparison_tests,
+            )
+
+            tests, missing, resolved = resolve_comparison_tests(test_ids)
+            if missing:
                 return None
+            uses_cycles = comparison_uses_cycles(resolved)
+            if uses_cycles and not grupos:
+                grupos = [[str(item)] for item in test_ids]
 
             from app.models.classTest import ClassTest
 
+            from app.services.application_cycle_service import cycle_filter_from_request
+
             tests_with_dates = []
-            for test in tests:
-                class_tests = ClassTest.query.filter_by(test_id=test.id).all()
+            for test in ([] if uses_cycles else tests):
+                class_tests = cycle_filter_from_request(
+                    ClassTest.query.filter_by(test_id=test.id),
+                    ClassTest,
+                    [str(test.id)],
+                ).all()
                 application_date = None
                 for ct in class_tests:
                     if ct.application:
@@ -264,7 +278,7 @@ class EvolutionGroupsService:
             )
 
             all_results: Dict[str, List[Any]] = {}
-            for test in ordered_tests:
+            for test in ([] if uses_cycles else ordered_tests):
                 if escopo_calculo:
                     class_ids = class_ids_for_evaluation_in_scope(str(test.id), escopo_calculo)
                     base_ids = [
@@ -278,10 +292,18 @@ class EvolutionGroupsService:
                 else:
                     from app.models.evaluationResult import EvaluationResult
 
-                    results = EvaluationResult.query.filter_by(test_id=test.id).all()
+                    results = cycle_filter_from_request(
+                        EvaluationResult.query.filter_by(test_id=test.id),
+                        EvaluationResult,
+                        [str(test.id)],
+                    ).all()
                     class_ids = [
                         item.class_id
-                        for item in ClassTest.query.filter_by(test_id=test.id).all()
+                        for item in cycle_filter_from_request(
+                            ClassTest.query.filter_by(test_id=test.id),
+                            ClassTest,
+                            [str(test.id)],
+                        ).all()
                         if item.class_id
                     ]
                 from app.services.evolution_points_service import _aplicar_recorte
@@ -291,7 +313,7 @@ class EvolutionGroupsService:
                 )
                 all_results[test.id] = results or []
 
-            if grupos and any(len(group) > 1 for group in grupos):
+            if grupos and (uses_cycles or any(len(group) > 1 for group in grupos)):
                 from app.services.evolution_points_service import build_comparison_points
 
                 # GERAL alinhado ao ResultadoEscopo: só completos (Regra B).

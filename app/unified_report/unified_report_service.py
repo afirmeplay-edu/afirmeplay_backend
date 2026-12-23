@@ -392,11 +392,18 @@ def _compute_digital_fallback_batch(
     if not student_ids_needing:
         return {}
     objective_items, _skills = _load_objective_items(str(test.id))
+    from app.services.application_cycle_service import scope_query_to_request_cycle
+
     answers_by_student: Dict[Any, Dict[Any, StudentAnswer]] = defaultdict(dict)
-    for row in StudentAnswer.query.filter(
-        StudentAnswer.test_id == str(test.id),
-        StudentAnswer.student_id.in_(student_ids_needing),
-    ).all():
+    answer_query = scope_query_to_request_cycle(
+        StudentAnswer.query.filter(
+            StudentAnswer.test_id == str(test.id),
+            StudentAnswer.student_id.in_(student_ids_needing),
+        ),
+        StudentAnswer,
+        [str(test.id)],
+    )
+    for row in answer_query.all():
         answers_by_student[row.student_id][row.question_id] = row
         answers_by_student[str(row.student_id)][row.question_id] = row
 
@@ -534,9 +541,15 @@ def _load_eval_results_digital(
 ) -> Dict[str, EvaluationResult]:
     if not student_ids:
         return {}
-    rows = EvaluationResult.query.filter(
-        EvaluationResult.test_id == str(test_id),
-        EvaluationResult.student_id.in_(student_ids),
+    from app.services.application_cycle_service import scope_query_to_request_cycle
+
+    rows = scope_query_to_request_cycle(
+        EvaluationResult.query.filter(
+            EvaluationResult.test_id == str(test_id),
+            EvaluationResult.student_id.in_(student_ids),
+        ),
+        EvaluationResult,
+        [str(test_id)],
     ).all()
     best: Dict[str, EvaluationResult] = {}
     for row in rows:

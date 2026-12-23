@@ -97,6 +97,17 @@ def _fetch_class_tests(
 
     if avaliacao_ids:
         query = query.filter(ClassTest.test_id.in_([str(t) for t in avaliacao_ids]))
+    from app.services.application_cycle_service import (
+        _request_cycle_args,
+        apply_class_test_year_filter,
+        scope_query_to_request_cycle,
+    )
+
+    application_id, year = _request_cycle_args()
+    if application_id is None and year is not None:
+        query = apply_class_test_year_filter(query, year)
+    else:
+        query = scope_query_to_request_cycle(query, ClassTest, avaliacao_ids)
     if escola_ids:
         query = query.filter(School.id.in_([str(e) for e in escola_ids]))
     if serie_ids:

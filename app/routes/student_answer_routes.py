@@ -564,10 +564,21 @@ def submit_answers():
                     continue
                 
                 # Verificar se já existe resposta para esta questão nesta sessão
+                from app.services.application_cycle_service import (
+                    bind_answer_cycle,
+                    bind_row_cycle,
+                    resolve_write_application_id,
+                )
+                if not _session_application_id(session):
+                    bind_row_cycle(
+                        session,
+                        resolve_write_application_id(str(_test_id_v), str(_student_id_v)),
+                    )
                 existing_answer = _find_session_answer(session, question_id)
                 
                 if existing_answer:
                     # Atualizar resposta existente
+                    bind_answer_cycle(existing_answer, _session_application_id(session))
                     existing_answer.answer = str(answer)
                     existing_answer.answered_at = datetime.utcnow()
                     student_answer = existing_answer
@@ -998,12 +1009,21 @@ def save_partial_answers():
                 logging.warning(f"Questão {question_id} não encontrada no teste {_test_id}")
                 continue
             
-            from app.services.application_cycle_service import find_answer
+            from app.services.application_cycle_service import (
+                bind_answer_cycle,
+                bind_row_cycle,
+                find_answer,
+                resolve_write_application_id,
+            )
+            if not _application_id:
+                _application_id = resolve_write_application_id(str(_test_id), str(_student_id))
+                bind_row_cycle(session, _application_id)
             existing_answer = find_answer(
                 _student_id, _test_id, question_id, _application_id
             )
             
             if existing_answer:
+                bind_answer_cycle(existing_answer, _application_id)
                 existing_answer.answer = str(answer)
                 existing_answer.answered_at = datetime.utcnow()
                 student_answer = existing_answer

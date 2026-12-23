@@ -7558,6 +7558,10 @@ def listar_alunos_evolucao_cartao():
             "students": evolution["students"],
         }), 200
     except Exception as e:
+        from app.services.application_cycle_service import CycleResolutionError
+
+        if isinstance(e, CycleResolutionError):
+            return jsonify(e.payload), e.status
         logging.error(
             "Erro ao listar alunos para Evolução (cartão resposta): %s",
             e,

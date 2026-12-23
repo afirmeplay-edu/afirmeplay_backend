@@ -71,7 +71,8 @@ def validate_merge_points(points: Sequence[Sequence[str]], tests: Sequence[Any])
         ordered = []
         missing = []
         for test_id in group:
-            test = by_id.get(str(test_id))
+            instrument_id, _application_id = _resolve_evolution_point(str(test_id))
+            test = by_id.get(str(instrument_id))
             if test is None:
                 missing.append(str(test_id))
             else:
@@ -134,22 +135,73 @@ def _as_naive_utc(value: Any) -> datetime:
 
 
 def _resolve_evolution_point(raw_id: str):
+    """Aceita o id da prova ou o id do ciclo devolvido em /evolucao/avaliacoes."""
+    from app.models.test import Test
     from app.services.application_cycle_service import get_test_application
 
-    application = get_test_application(str(raw_id))
+    raw_id = str(raw_id)
+    try:
+        if Test.query.get(raw_id) is not None:
+            return raw_id, None
+        application = get_test_application(raw_id)
+    except Exception:
+        return raw_id, None
     if application is not None:
         return str(application.test_id), str(application.id)
-    return str(raw_id), None
+    return raw_id, None
+
+
+def resolve_comparison_tests(raw_ids: Sequence[str]):
+    """Devolve (provas encontradas, ids ausentes, mapa id recebido -> prova/ciclo)."""
+    from app.models.test import Test
+
+    resolved = {}
+    instrument_ids = []
+    for raw_id in raw_ids:
+        test_id, application_id = _resolve_evolution_point(str(raw_id))
+        resolved[str(raw_id)] = (test_id, application_id)
+        if test_id not in instrument_ids:
+            instrument_ids.append(test_id)
+    tests = Test.query.filter(Test.id.in_(instrument_ids or ["__none__"])).all()
+    found = {str(test.id) for test in tests}
+    missing = [
+        raw_id
+        for raw_id, (test_id, _application_id) in resolved.items()
+        if test_id not in found
+    ]
+    return tests, missing, resolved
+
+
+def comparison_uses_cycles(resolved) -> bool:
+    return any(application_id for _test_id, application_id in resolved.values())
+
+
+def point_has_results(raw_id: str) -> bool:
+    from app.models.evaluationResult import EvaluationResult
+    from app.services.application_cycle_service import cycle_filter_from_request, pinned_report_cycle
+
+    test_id, application_id = _resolve_evolution_point(str(raw_id))
+    with pinned_report_cycle(test_id, application_id):
+        return (
+            cycle_filter_from_request(
+                EvaluationResult.query.filter_by(test_id=test_id),
+                EvaluationResult,
+                [str(test_id)],
+            ).first()
+            is not None
+        )
 
 
 def _earliest_application(test: Any, application_id: str = None) -> datetime:
     from app.models.classTest import ClassTest
 
+    from app.services.application_cycle_service import cycle_filter_from_request, pinned_report_cycle
+
     application_date = None
     query = ClassTest.query.filter_by(test_id=str(test.id))
-    if application_id:
-        query = query.filter(ClassTest.application_id == str(application_id))
-    for class_test in query.all():
+    with pinned_report_cycle(str(test.id), application_id):
+        class_tests = cycle_filter_from_request(query, ClassTest, [str(test.id)]).all()
+    for class_test in class_tests:
         if not class_test.application:
             continue
         try:
@@ -179,7 +231,36 @@ def _load_scoped_results(
         query_evaluation_results_for_class_group,
     )
 
+    from app.services.application_cycle_service import pinned_report_cycle
+
     test_id, application_id = _resolve_evolution_point(test_id)
+    with pinned_report_cycle(test_id, application_id):
+        return _load_scoped_results_for_cycle(
+            test_id,
+            application_id,
+            escopo_calculo,
+            alunos_filtro=alunos_filtro,
+            parear=parear,
+        )
+
+
+def _load_scoped_results_for_cycle(
+    test_id: str,
+    application_id: Optional[str],
+    escopo_calculo: Optional[Dict[str, Any]],
+    *,
+    alunos_filtro: str = "todos",
+    parear: bool = False,
+):
+    from app.models.evaluationResult import EvaluationResult
+    from app.models.student import Student
+    from app.routes.evaluation_results_routes import _dedupe_evaluation_results_by_student
+    from app.services.application_cycle_service import apply_cycle_filter
+    from app.services.evaluation_result_snapshot import (
+        class_ids_for_evaluation_in_scope,
+        query_evaluation_results_for_class_group,
+    )
+
     application_ids = [application_id] if application_id else None
 
     if escopo_calculo:
@@ -212,13 +293,24 @@ def _load_scoped_results(
         if class_test.class_id
     ]
     results_q = EvaluationResult.query.filter_by(test_id=test_id)
-    results = apply_cycle_filter(
-        results_q,
-        EvaluationResult.application_id,
-        application_ids,
-        test_column=EvaluationResult.test_id,
-        test_ids=[test_id],
-    ).all()
+    if application_ids:
+        results = apply_cycle_filter(
+            results_q,
+            EvaluationResult.application_id,
+            application_ids,
+            test_column=EvaluationResult.test_id,
+            test_ids=[test_id],
+        ).all()
+    else:
+        from app.services.application_cycle_service import cycle_filter_from_request
+
+        class_q = cycle_filter_from_request(class_q, ClassTest, [test_id])
+        class_ids = [
+            class_test.class_id
+            for class_test in class_q.all()
+            if class_test.class_id
+        ]
+        results = cycle_filter_from_request(results_q, EvaluationResult, [test_id]).all()
     return _aplicar_recorte(test_id, class_ids, results, alunos_filtro, parear)
 
 
@@ -266,15 +358,20 @@ class ComparisonPointData:
         )
 
 
-def _grade_info_for_tests(tests: Sequence[Any]) -> Dict[str, Any]:
+def _grade_info_for_tests(tests: Sequence[Any], application_ids: Optional[Sequence[Optional[str]]] = None) -> Dict[str, Any]:
+    from app.services.application_cycle_service import pinned_report_cycle
     from app.services.evaluation_comparison_service import EvaluationComparisonService
 
     classes: Dict[str, Dict[str, str]] = {}
     grade_names: List[str] = []
     grade_id = None
     grade_name = None
-    for test in tests:
-        info = EvaluationComparisonService._resolve_test_grade_info(test)
+    for index, test in enumerate(tests):
+        application_id = None
+        if application_ids and index < len(application_ids):
+            application_id = application_ids[index]
+        with pinned_report_cycle(str(test.id), application_id):
+            info = EvaluationComparisonService._resolve_test_grade_info(test)
         for class_ref in info.get("classes") or []:
             class_id = str(class_ref.get("id") or "")
             if class_id and class_id not in classes:
@@ -375,7 +472,10 @@ def build_comparison_points(
                     results=results,
                     class_ids=list(class_ids or []),
                     is_group=False,
-                    grade_info=_grade_info_for_tests(ordered),
+                    grade_info=_grade_info_for_tests(
+                        ordered,
+                        [resolved_by_raw.get(ordered_raw[0], (None, None))[1]],
+                    ),
                     representative_test=test,
                 )
             )
@@ -427,7 +527,10 @@ def build_comparison_points(
                     "As avaliações do grupo não possuem alunos em comum no escopo selecionado"
                 )
             raise ValueError("As avaliações do grupo não possuem resultados no escopo selecionado")
-        dates = [_earliest_application(test) for test in ordered]
+        dates = [
+            _earliest_application(test, resolved_by_raw.get(raw_id, (None, None))[1])
+            for test, raw_id in zip(ordered, ordered_raw)
+        ]
         built.append(
             ComparisonPointData(
                 ids=[str(test.id) for test in ordered],
@@ -439,7 +542,10 @@ def build_comparison_points(
                 results=merged,
                 class_ids=class_ids,
                 is_group=True,
-                grade_info=_grade_info_for_tests(ordered),
+                grade_info=_grade_info_for_tests(
+                    ordered,
+                    [resolved_by_raw.get(raw_id, (None, None))[1] for raw_id in ordered_raw],
+                ),
                 tests_info=list(infos),
                 representative_test=ordered[0],
             )

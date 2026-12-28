@@ -12,7 +12,7 @@ import tempfile
 import uuid
 import zipfile
 from datetime import datetime, timedelta
-from typing import Any, BinaryIO, Dict, List, Tuple
+from typing import Any, BinaryIO, Dict, Iterable, List, Tuple
 from urllib.parse import urlsplit
 
 from minio.error import S3Error
@@ -94,11 +94,9 @@ def _ler_pedido(dados: Any) -> Tuple[uuid.UUID, List[str], int]:
     return turma_id, ids, dias
 
 
-def _questoes_visiveis(ids: List[str], user: Dict[str, Any], city_id: str) -> Dict[str, Question]:
+def questoes_no_escopo(user: Dict[str, Any], city_id: str):
     """Mesmo escopo da listagem de questões: globais, do município e as próprias."""
-    query = play_questions_only(Question.query.options(joinedload(Question.subject), joinedload(Question.grade)))
-    query = query.filter(
-        Question.id.in_(ids),
+    return play_questions_only(Question.query).filter(
         or_(
             Question.scope_type == "GLOBAL",
             and_(Question.scope_type == "CITY", Question.owner_city_id == str(city_id)),
@@ -112,7 +110,17 @@ def _questoes_visiveis(ids: List[str], user: Dict[str, Any], city_id: str) -> Di
             ),
         ),
     )
-    return {str(q.id): q for q in query.all()}
+
+
+def codigos_de_habilidade(questoes: Iterable[Question]) -> Dict[str, str]:
+    """{question_id: "EF05MA01, ..."}, vazio quando a questão não tem habilidade."""
+    por_questao = {str(q.id): _extract_skill_ids_from_question_field(q.skill) for q in questoes}
+    habilidades = _fetch_skills_batch({s for lista in por_questao.values() for s in lista})
+    saida = {}
+    for i, lista in por_questao.items():
+        achadas = (habilidades.get(_norm_skill_key(s)) for s in lista)
+        saida[i] = ", ".join(c for c in ((h.code or "").strip() for h in achadas if h) if c)
+    return saida
 
 
 def montar_pacote(user: Dict[str, Any], city_id: str, dados: Any) -> Tuple[Dict[str, Any], List[dict], List[dict]]:
@@ -129,9 +137,9 @@ def montar_pacote(user: Dict[str, Any], city_id: str, dados: Any) -> Tuple[Dict[
     if len(alunos) > MAX_ALUNOS:
         raise AoVivoErro(f"O jogo aceita até {MAX_ALUNOS} alunos por turma.", 422)
 
-    visiveis = _questoes_visiveis(ids, user, city_id)
-    habilidades_por_questao = {i: _extract_skill_ids_from_question_field(q.skill) for i, q in visiveis.items()}
-    habilidades = _fetch_skills_batch({s for lista in habilidades_por_questao.values() for s in lista})
+    query = questoes_no_escopo(user, city_id).options(joinedload(Question.subject), joinedload(Question.grade))
+    visiveis = {str(q.id): q for q in query.filter(Question.id.in_(ids)).all()}
+    habilidades = codigos_de_habilidade(visiveis.values())
     escola = School.query.filter(School.id == turma.school_id).first() if turma.school_id else None
     municipio = db.session.get(City, str(city_id))
     professor = db.session.get(User, user["id"])
@@ -152,14 +160,7 @@ def montar_pacote(user: Dict[str, Any], city_id: str, dados: Any) -> Tuple[Dict[
         try:
             if i not in visiveis:
                 raise QuestaoRecusada("Questão não encontrada ou sem permissão.")
-            codigos = [
-                (habilidades[_norm_skill_key(s)].code or "").strip()
-                for s in habilidades_por_questao[i]
-                if _norm_skill_key(s) in habilidades
-            ]
-            questao, notas = converter_questao(
-                visiveis[i], ", ".join(c for c in codigos if c), ano_da_turma, baixar
-            )
+            questao, notas = converter_questao(visiveis[i], habilidades[i], ano_da_turma, baixar)
             questoes.append(questao)
             avisos += [{"question_id": i, "aviso": n} for n in notas]
         except QuestaoRecusada as exc:

@@ -511,3 +511,85 @@ def test_corpo_invalido_ou_grande(cliente):
     assert enviar(cliente, pacote, [1]).status_code == 422
     r = enviar(cliente, pacote, {"titulo": "x" * (5 * 1024 * 1024)})
     assert r.status_code == 413 and "grande demais" in r.get_json()["erro"]
+
+
+# ------------------------------------------------------------ consultas da tela
+
+
+def ver(cliente, caminho, usuario="prof", papel="professor", **filtros):
+    token = pyjwt.encode(
+        {"sub": usuario, "role": papel, "tenant_id": CIDADE, "type": "access", "jti": "x", "fresh": False, "iat": 0,
+         "exp": 4102444800},
+        permissoes.SECRET_KEY, algorithm="HS256",
+    )
+    r = cliente.http.get(f"/ao-vivo/{caminho}", query_string=filtros, headers={"Authorization": f"Bearer {token}"})
+    return r.status_code, r.get_json()
+
+
+def test_turmas_seguem_a_permissao_do_pacote(cliente):
+    _, turmas = ver(cliente, "turmas")
+    assert [(t["nome"], t["alunos"], t["disponivel"], t["ano"]) for t in turmas] == [("5º A", 2, True, 5), ("5º C", 0, False, 5)]
+    assert turmas[0]["escola"]["nome"] == "Escola Teste"
+    assert ver(cliente, "turmas", "prof2") == (200, [])
+    assert len(ver(cliente, "turmas", "tec", "tecadm")[1]) == 3
+    for caminho in ("turmas", "questoes", "partidas", "partidas/x"):
+        assert ver(cliente, caminho, "aluno", "aluno")[0] == 403
+        assert cliente.http.get(f"/ao-vivo/{caminho}").status_code == 401
+
+
+def test_questoes_so_as_que_o_jogo_aceita_e_no_escopo(cliente):
+    # translate() e lower() com acento existem no Postgres, mas não no SQLite.
+    banco = db.session.connection().connection.driver_connection
+    banco.create_function("lower", 1, lambda s: s and s.lower())
+    banco.create_function("translate", 3, lambda s, de, para: s and s.translate(str.maketrans(de, para)))
+    db.session.add(Question(id=ident(300), text="Dissertativa?", subject_id="mat", grade_level=uuid.UUID(int=41),
+                            question_type="open", correct_answer="x"))
+    db.session.add(Question(id=ident(301), text="Área do TRIÂNGULO 50%?", subject_id="mat", grade_level=uuid.UUID(int=41),
+                            question_type="multipleChoice", correct_answer="B", difficulty_level="Básico",
+                            alternatives=[{"id": "option-0", "text": "só uma"}]))
+    db.session.commit()
+    _, r = ver(cliente, "questoes")
+    por = {q["id"]: q for q in r["questoes"]}
+    assert set(por) == {Q1, Q2, Q_PRIVADA, ident(301)} and r["total"] == 4
+    assert por[Q1]["habilidade"] == "EF05MA01" and por[Q1]["previa"]["gabarito"] == "B" and por[Q1]["ano"] == 5
+    assert por[ident(301)]["previa"] is None and "alternativas" in por[ident(301)]["motivo"]
+    assert Q_PRIVADA not in {q["id"] for q in ver(cliente, "questoes", "prof2")[1]["questoes"]}
+
+    def ids(**f):
+        return {q["id"] for q in ver(cliente, "questoes", **f)[1]["questoes"]}
+
+    assert ids(minhas=1) == {Q_PRIVADA}
+    assert ids(busca="triangulo area") == ids(busca="50%") == ids(dificuldade="Básico") == {ident(301)}
+    assert ids(busca="%") == {ident(301)} and ids(busca="_") == set()
+    assert ids(ano=4) == ids(disciplina="Língua Portuguesa") == ids(pagina=2) == set()
+    assert len(ids(ano=5, disciplina="Matemática", pagina="x")) == 4
+
+
+def test_partidas_lista_e_detalhe(cliente):
+    assert ver(cliente, "partidas")[1]["partidas"] == []
+    pacote = baixar_dados(cliente)
+    enviar(cliente, pacote, resultado(pacote))
+    _, r = ver(cliente, "partidas", class_id=TURMA)
+    (linha,) = r["partidas"]
+    assert (linha["participantes"], linha["aproveitamento"], linha["turma"]["nome"], linha["situacao"]) == (2, 50, "5º A", "finalizada")
+    assert linha["criada_em"] == "2026-12-28T12:00:00Z"
+    assert ver(cliente, "partidas", class_id=OUTRA_TURMA)[1]["total"] == 0
+    status, d = ver(cliente, f"partidas/{linha['id']}")
+    assert status == 200 and d["ausentes"] == []
+    assert [(p["nome"], p["posicao"], p["pontos"], p["acertos"]) for p in d["participantes"]] == [
+        ("Ana Teste", 1, 1913, 2), ("Bia Teste", 2, 0, 0)]
+    assert [(q["acertos"], q["erros"], q["brancos"], q["aproveitamento"]) for q in d["questoes"]] == [(1, 1, 0, 50), (1, 0, 1, 50)]
+    assert d["questoes"][0]["resumo"] == "Pergunta 1?" and d["participantes"][1]["respostas"][1]["resposta"] is None
+    # Quem não tem a turma não vê; o técnico do município vê.
+    assert ver(cliente, "partidas", "prof2")[1]["total"] == 0 and ver(cliente, f"partidas/{linha['id']}", "prof2")[0] == 404
+    assert ver(cliente, "partidas", "tec", "tecadm")[1]["total"] == 1
+    assert ver(cliente, "partidas/nao-existe")[0] == 404
+
+
+def test_detalhe_distingue_alunos_de_mesmo_nome(cliente):
+    from app.ao_vivo.consultas import _nomes_distintos
+
+    aluno = Student.query.filter(Student.registration.isnot(None)).first()
+    outro = str(uuid.uuid4())
+    nomes = _nomes_distintos({str(aluno.id): "Ana Lima", outro: "Ana Lima", "x": "Bia"})
+    assert nomes == {str(aluno.id): f"Ana Lima (matrícula {aluno.registration})", outro: "Ana Lima", "x": "Bia"}

@@ -5,7 +5,7 @@ from flask_jwt_extended import jwt_required
 from werkzeug.exceptions import RequestEntityTooLarge
 
 from app import db
-from app.ao_vivo import pacotes, resultados
+from app.ao_vivo import consultas, pacotes, resultados
 from app.ao_vivo.pacotes import AoVivoErro
 from app.decorators import get_current_tenant_context, requires_city_context
 from app.decorators.role_required import get_current_user_from_token, role_required
@@ -20,12 +20,52 @@ MAX_RESULTADO = 5 * 1024 * 1024
 @bp.errorhandler(AoVivoErro)
 def _erro_conhecido(exc):
     db.session.rollback()
-    return jsonify({"erro": str(exc), **exc.extra}), exc.status
+    # "erro" é lido pelo programa do professor; "error", pelo frontend.
+    return jsonify({"erro": str(exc), "error": str(exc), **exc.extra}), exc.status
 
 
 @bp.errorhandler(RequestEntityTooLarge)
 def _grande_demais(_exc):
     return jsonify({"erro": "O arquivo de resultado é grande demais."}), 413
+
+
+@bp.route("/turmas", methods=["GET"])
+@jwt_required()
+@requires_city_context
+@role_required(*_PAPEIS)
+@require_feature("games")
+def turmas():
+    return jsonify(consultas.listar_turmas(get_current_user_from_token()))
+
+
+@bp.route("/questoes", methods=["GET"])
+@jwt_required()
+@requires_city_context
+@role_required(*_PAPEIS)
+@require_feature("games")
+def questoes():
+    """Filtros: disciplina, ano, dificuldade, busca, minhas=1 e pagina."""
+    city_id = str(get_current_tenant_context().city_id)
+    return jsonify(consultas.listar_questoes(get_current_user_from_token(), city_id, request.args))
+
+
+@bp.route("/partidas", methods=["GET"])
+@jwt_required()
+@requires_city_context
+@role_required(*_PAPEIS)
+@require_feature("games")
+def partidas():
+    """Filtros: class_id e pagina."""
+    return jsonify(consultas.listar_partidas(get_current_user_from_token(), request.args))
+
+
+@bp.route("/partidas/<string:partida_id>", methods=["GET"])
+@jwt_required()
+@requires_city_context
+@role_required(*_PAPEIS)
+@require_feature("games")
+def partida(partida_id):
+    return jsonify(consultas.ver_partida(get_current_user_from_token(), partida_id))
 
 
 @bp.route("/pacotes/conferir", methods=["POST"])

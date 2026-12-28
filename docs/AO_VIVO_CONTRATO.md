@@ -36,7 +36,16 @@ O `sala.afirme` contém nomes de alunos e o gabarito. Não serve para prova sigi
 
 A credencial só envia resultados daquele pacote. O servidor confere alunos, questões e acertos com a cópia guardada no banco e recalcula o placar.
 
-## 3. Para colocar no ar
+## 3. Leituras da tela Desafio ao Vivo (login do Afirme Play)
+
+Todas são `GET`, em páginas de 20, e mostram só o que a pessoa pode ver.
+
+- `/ao-vivo/turmas`: turmas com escola, ano e número de alunos. `disponivel` é falso sem alunos ou com mais de 100.
+- `/ao-vivo/questoes?disciplina=&ano=&dificuldade=&busca=&minhas=1&pagina=`: questões de múltipla escolha. Quando o jogo não consegue usar uma questão, `motivo` explica e `previa` vem nula.
+- `/ao-vivo/partidas?class_id=&pagina=`: partidas recebidas.
+- `/ao-vivo/partidas/<id>`: placar, respostas por aluno, acertos por questão e ausentes. Alunos com nomes iguais aparecem com a matrícula. Sem permissão, responde 404.
+
+## 4. Para colocar no ar
 
 1. Rodar a migração `20261228_ao_vivo` (só cria tabelas).
 2. Enviar o programa ao MinIO: bucket `ao-vivo` (privado), objeto `programa/AfirmePlay-AoVivo.zip`, com um único `.exe` e nenhum `.afirme`.

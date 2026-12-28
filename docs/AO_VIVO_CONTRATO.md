@@ -30,7 +30,7 @@ O `sala.afirme` contém nomes de alunos e o gabarito. Não serve para prova sigi
 | 200 `atualizada` | Partida avançou desde o último envio | Marca como enviada |
 | 200 `ja_recebida` | Repetição ou versão mais antiga | Marca como enviada |
 | 401 | Credencial inválida | Não tenta de novo |
-| 409 | Conflito | Tenta de novo |
+| 409, 5xx ou sem internet | Conflito ou falha passageira | Tenta de novo |
 | 410 | Passaram 30 dias do vencimento do pacote | Não tenta de novo |
 | 413, 422 | Arquivo grande demais ou diferente do pacote | Não tenta de novo |
 
@@ -40,4 +40,4 @@ A credencial só envia resultados daquele pacote. O servidor confere alunos, que
 
 1. Rodar a migração `20261228_ao_vivo` (só cria tabelas).
 2. Enviar o programa ao MinIO: bucket `ao-vivo` (privado), objeto `programa/AfirmePlay-AoVivo.zip`, com um único `.exe` e nenhum `.afirme`.
-3. Definir `AO_VIVO_API_URL` com o endereço público da API.
+3. Definir `AO_VIVO_API_URL` com o endereço público da API, em `https`. Sem isso, `pacotes` responde 503: o programa não envia dados de alunos por endereço inseguro.

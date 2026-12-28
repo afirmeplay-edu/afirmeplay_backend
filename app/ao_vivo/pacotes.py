@@ -13,6 +13,7 @@ import uuid
 import zipfile
 from datetime import datetime, timedelta
 from typing import Any, BinaryIO, Dict, List, Tuple
+from urllib.parse import urlsplit
 
 from minio.error import S3Error
 from sqlalchemy import and_, or_
@@ -228,6 +229,16 @@ def _zip_com_programa(conteudo: bytes) -> BinaryIO:
         raise
 
 
+def _endereco_de_envio(api_url: str) -> str:
+    """O programa só envia dados de alunos por HTTPS. Melhor avisar aqui do que depois do jogo."""
+    base = (os.getenv("AO_VIVO_API_URL") or api_url).rstrip("/")
+    partes = urlsplit(base)
+    if partes.scheme != "https" and partes.hostname not in ("localhost", "127.0.0.1"):
+        logger.error("Ao Vivo: defina AO_VIVO_API_URL com o endereço https público da API.")
+        raise AoVivoErro("O envio de resultados não está configurado. Avise o suporte.", 503)
+    return f"{base}/ao-vivo/resultados"
+
+
 def gerar_download(
     user: Dict[str, Any], city_id: str, dados: Any, api_url: str
 ) -> Tuple[BinaryIO, int, str]:
@@ -239,7 +250,7 @@ def gerar_download(
     # Serve só para enviar resultados deste pacote; o banco guarda apenas o hash.
     segredo = secrets.token_urlsafe(32)
     pacote["envio"] = {
-        "url": f"{(os.getenv('AO_VIVO_API_URL') or api_url).rstrip('/')}/ao-vivo/resultados",
+        "url": _endereco_de_envio(api_url),
         "token": f"{city_id}.{pacote['pacote_id']}.{segredo}",
     }
     conteudo = _bytes_do_pacote(pacote)

@@ -320,6 +320,14 @@ def baixar_dados(cliente, **corpo):
     return json.loads(r.data)
 
 
+def test_endereco_de_envio_exige_https(cliente, monkeypatch):
+    monkeypatch.setenv("AO_VIVO_API_URL", "https://api.exemplo.test/")
+    assert baixar_dados(cliente)["envio"]["url"] == "https://api.exemplo.test/ao-vivo/resultados"
+    monkeypatch.setenv("AO_VIVO_API_URL", "http://api.exemplo.test")
+    assert pedir(cliente, somente_dados=True).status_code == 503
+    assert AoVivoPacote.query.count() == 1  # o recusado não foi gravado
+
+
 def test_zip_traz_programa_e_turma(cliente):
     r = pedir(cliente)
     assert r.status_code == 200 and r.mimetype == "application/zip" and r.headers["Cache-Control"] == "no-store"

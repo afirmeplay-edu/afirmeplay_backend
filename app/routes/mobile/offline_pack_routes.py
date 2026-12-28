@@ -13,7 +13,23 @@ from app.services.mobile import offline_pack_service as pack_svc
 def _sanitize_scope(raw) -> dict:
     if not isinstance(raw, dict):
         raise ValueError("scope deve ser um objeto")
-    return {k: v for k, v in raw.items() if not str(k).startswith("_")}
+    cleaned = {k: v for k, v in raw.items() if not str(k).startswith("_")}
+    from app.services.application_cycle_service import (
+        CycleResolutionError,
+        parse_year,
+        suggested_year,
+    )
+
+    raw_year = cleaned.get("ano") if cleaned.get("ano") is not None else cleaned.get("year")
+    try:
+        year = parse_year(raw_year) if raw_year is not None else suggested_year()
+    except CycleResolutionError as exc:
+        raise ValueError(str(exc)) from exc
+    if year is None:
+        year = suggested_year()
+    cleaned["ano"] = year
+    cleaned.pop("year", None)
+    return cleaned
 
 
 def _web_pack_auth():

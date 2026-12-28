@@ -227,6 +227,7 @@ def collect_forms_for_school(
     school_id: str,
     form_ids: Optional[Set[str]] = None,
     class_ids: Optional[Set[str]] = None,
+    year: Optional[int] = None,
 ) -> Tuple[Dict[str, Dict[str, Any]], List[Tuple[str, str]], List[Tuple[str, str]]]:
     """
     Coleta formulários já enviados (com FormRecipient) para uma escola.
@@ -251,7 +252,18 @@ def collect_forms_for_school(
             exc_info=True,
         )
 
-    recipients = _recipient_query_for_school(school_id, form_ids).all()
+    recipient_query = _recipient_query_for_school(school_id, form_ids)
+    if year is not None:
+        from app.socioeconomic_forms.services.filter_utils import apply_form_year_filter
+
+        year_form_ids = [
+            str(row[0])
+            for row in apply_form_year_filter(Form.query, year).with_entities(Form.id).all()
+        ]
+        if not year_form_ids:
+            return {}, [], []
+        recipient_query = recipient_query.filter(Form.id.in_(year_form_ids))
+    recipients = recipient_query.all()
     if not recipients:
         return {}, [], []
 

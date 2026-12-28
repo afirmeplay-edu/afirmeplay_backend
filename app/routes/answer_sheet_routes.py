@@ -2225,6 +2225,9 @@ def list_gabaritos():
         if not _user_sees_all_city_gabaritos(user):
             query = query.filter(AnswerSheetGabarito.created_by == str(user['id']))
         query = apply_municipality_availability_filter(query, AnswerSheetGabarito, user)
+        from app.services.application_cycle_service import apply_gabarito_year_filter
+
+        query = apply_gabarito_year_filter(query)
         
         # Aplicar filtros adicionais
         if class_id:

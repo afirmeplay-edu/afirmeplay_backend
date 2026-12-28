@@ -42,7 +42,7 @@ logger = logging.getLogger(__name__)
 
 TEMPLATE_NAME = "afirme_ler_written_test.html"
 COVER_SUBJECT = "AVALIAÇÃO ESCRITA"
-EDUCACIONAL_LOGO_FILENAME = "Afirme-edu-logo.png"
+EDUCACIONAL_LOGO_FILENAME = "logo-afirme-alfa.png"
 DICTATION_WRITING_LINES = 1
 PRODUCTION_WRITING_LINES = 15
 PDF_MODES = frozenset({"student", "applicator"})
@@ -385,7 +385,7 @@ class WrittenTestPdfService:
             return None
 
     def _educacional_logo(self) -> Optional[str]:
-        """Logo Afirme Educacional (capa e fallback do cabeçalho do caderno)."""
+        """Logo Afirme Alfabetização (capa e fallback do cabeçalho do caderno)."""
         global _EDUCACIONAL_LOGO_CACHE
         if _EDUCACIONAL_LOGO_CACHE is not None:
             return _EDUCACIONAL_LOGO_CACHE or None

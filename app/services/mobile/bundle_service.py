@@ -113,6 +113,7 @@ def collect_school_scope(
     gabarito_ids_filter: Optional[Set[str]] = None,
     class_ids_filter: Optional[Set[str]] = None,
     form_ids_filter: Optional[Set[str]] = None,
+    year: Optional[int] = None,
 ) -> Tuple[
     List[str],
     Dict[str, Test],
@@ -141,8 +142,13 @@ def collect_school_scope(
     if not class_ids:
         return [], {}, [], {}, [], {}, [], []
 
-    # Coletar testes online (já existente)
-    class_tests = ClassTest.query.filter(ClassTest.class_id.in_(class_ids)).all()
+    # Coletar testes online do ciclo letivo, quando o pacote informa o ano.
+    class_tests_query = ClassTest.query.filter(ClassTest.class_id.in_(class_ids))
+    if year is not None:
+        from app.services.application_cycle_service import apply_class_test_year_filter
+
+        class_tests_query = apply_class_test_year_filter(class_tests_query, year)
+    class_tests = class_tests_query.all()
     test_ids = list({ct.test_id for ct in class_tests})
 
     students_by_class: Dict[str, List[Student]] = {}
@@ -169,12 +175,14 @@ def collect_school_scope(
         school_id,
         gabarito_ids=gabarito_ids_filter,
         class_ids=class_ids_filter,
+        year=year,
     )
 
     forms_map, student_form_links, user_form_links = collect_forms_for_school(
         school_id,
         form_ids=form_ids_filter,
         class_ids=class_ids_filter,
+        year=year,
     )
 
     return (

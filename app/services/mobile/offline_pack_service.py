@@ -511,6 +511,17 @@ def _optional_id_set(key: str, scope: Dict[str, Any]) -> Optional[Set[str]]:
     return {str(x) for x in raw}
 
 
+def pack_scope_year(scope: Dict[str, Any]) -> int:
+    """Ano letivo do pacote. Pacotes antigos sem ano usam o ciclo sugerido."""
+    from app.services.application_cycle_service import parse_year, suggested_year
+
+    try:
+        year = parse_year(scope.get("ano") if scope.get("ano") is not None else scope.get("year"))
+    except Exception:
+        year = None
+    return year if year is not None else suggested_year()
+
+
 def collect_filtered_scope(
     school_ids: List[str],
     test_ids: Optional[Set[str]],
@@ -518,6 +529,7 @@ def collect_filtered_scope(
     student_ids: Optional[Set[str]],
     gabarito_ids: Optional[Set[str]],
     form_ids: Optional[Set[str]] = None,
+    year: Optional[int] = None,
 ) -> Tuple[
     Dict[str, Test],
     List[Tuple[str, str]],
@@ -564,6 +576,7 @@ def collect_filtered_scope(
                 gabarito_ids_filter=gabarito_ids,
                 class_ids_filter=class_ids,
                 form_ids_filter=form_ids,
+                year=year,
             )
         except ValueError:
             continue
@@ -1157,12 +1170,13 @@ def redeem_offline_pack_page(
         student_ids = _optional_id_set("student_ids", user_sc)
         gabarito_ids = _optional_id_set("gabarito_ids", user_sc)
         form_ids = _optional_id_set("form_ids", user_sc)
+        pack_year = pack_scope_year(user_sc)
 
         logger.info(
             f"[OFFLINE-PACK-REDEEM] Filtros aplicados: "
             f"schools={len(school_ids)} tests={len(test_ids) if test_ids else 0} "
             f"classes={len(class_ids) if class_ids else 0} gabaritos={len(gabarito_ids) if gabarito_ids else 0} "
-            f"forms={len(form_ids) if form_ids else 0}"
+            f"forms={len(form_ids) if form_ids else 0} ano={pack_year}"
         )
 
         (
@@ -1174,7 +1188,7 @@ def redeem_offline_pack_page(
             student_form_links,
             user_form_links,
         ) = collect_filtered_scope(
-            school_ids, test_ids, class_ids, student_ids, gabarito_ids, form_ids
+            school_ids, test_ids, class_ids, student_ids, gabarito_ids, form_ids, year=pack_year
         )
 
         logger.info(
@@ -1209,10 +1223,16 @@ def redeem_offline_pack_page(
         for a, b in links:
             item = {"student_id": a, "test_id": b}
             try:
-                student = Student.query.get(a)
-                from app.services.application_cycle_service import resolve_student_application
+                from app.models.testApplication import TestApplication
 
-                cycle, _ct, _ol = resolve_student_application(student, b) if student else (None, None, None)
+                cycle = TestApplication.query.filter_by(test_id=str(b), year=int(pack_year)).first()
+                if cycle is None:
+                    student = Student.query.get(a)
+                    from app.services.application_cycle_service import resolve_student_application
+
+                    cycle, _ct, _ol = (
+                        resolve_student_application(student, b) if student else (None, None, None)
+                    )
                 if cycle is not None:
                     item["application_id"] = cycle.id
                     item["year"] = cycle.year
@@ -1239,6 +1259,7 @@ def redeem_offline_pack_page(
             student_ids = _optional_id_set("student_ids", user_sc)
             gabarito_ids = _optional_id_set("gabarito_ids", user_sc)
             form_ids = _optional_id_set("form_ids", user_sc)
+            pack_year = pack_scope_year(user_sc)
             (
                 _,
                 links,
@@ -1248,7 +1269,7 @@ def redeem_offline_pack_page(
                 student_form_links,
                 _,
             ) = collect_filtered_scope(
-                school_ids, test_ids, class_ids, student_ids, gabarito_ids, form_ids
+                school_ids, test_ids, class_ids, student_ids, gabarito_ids, form_ids, year=pack_year
             )
             student_keys = redeem_student_keys(
                 school_ids,

@@ -1097,7 +1097,7 @@ def test_pdf_html_prints_questions_without_answer_key(flask_app):
     assert "Qual é o animal?" in html
     assert "data:image/png;base64," in html  # imagens do MinIO embutidas
     assert "/questions/mc-img/images/" not in html
-    assert 'alt="Afirme Educacional"' in html
+    assert 'alt="Afirme Alfabetização"' in html
     assert "max-width: 58%" in html  # logo Educacional cabe no círculo da capa
     assert 'class="applicator-stimulus"' not in html
     for forbidden in ("sapato", "borboleta", "isCorrect", "SOLUCAO-SECRETA", "Pontuação", "pontos"):

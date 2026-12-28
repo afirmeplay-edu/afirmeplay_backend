@@ -23,15 +23,28 @@ logger = logging.getLogger(__name__)
 _BROAD_GABARITO_SCOPE_TYPES = ("city", "school")
 
 
+def _year_gabarito_ids(year: Optional[int]) -> Optional[Set[str]]:
+    if year is None:
+        return None
+    from app.services.application_cycle_service import gabarito_ids_matching_year
+
+    return gabarito_ids_matching_year(int(year))
+
+
 def _load_gabaritos_for_school(
     school_id: str,
     gabarito_ids: Optional[Set[str]] = None,
+    year: Optional[int] = None,
 ) -> List[AnswerSheetGabarito]:
     """
     Gabaritos com school_id na linha + escopo municipal/escola (school_id nulo).
     Com gabarito_ids, inclui IDs explícitos do pacote mesmo sem school_id.
+    Com year, restringe ao ciclo letivo do pacote.
     """
     by_id: Dict[str, AnswerSheetGabarito] = {}
+    year_ids = _year_gabarito_ids(year)
+    if year_ids is not None and not year_ids:
+        return []
 
     school_query = AnswerSheetGabarito.query.filter(
         AnswerSheetGabarito.school_id == school_id,
@@ -40,11 +53,18 @@ def _load_gabaritos_for_school(
         school_query = school_query.filter(
             AnswerSheetGabarito.id.in_(list(gabarito_ids))
         )
-    for gab in school_query.order_by(AnswerSheetGabarito.created_at.desc()).limit(50).all():
+    if year_ids is not None:
+        school_query = school_query.filter(AnswerSheetGabarito.id.in_(list(year_ids)))
+    school_rows = school_query.order_by(AnswerSheetGabarito.created_at.desc())
+    if year is None:
+        school_rows = school_rows.limit(50)
+    for gab in school_rows.all():
         by_id[str(gab.id)] = gab
 
     if gabarito_ids:
         missing = gabarito_ids - set(by_id.keys())
+        if year_ids is not None:
+            missing = missing & year_ids
         if missing:
             for gab in AnswerSheetGabarito.query.filter(
                 AnswerSheetGabarito.id.in_(list(missing))
@@ -55,13 +75,18 @@ def _load_gabaritos_for_school(
             AnswerSheetGabarito.school_id.is_(None),
             AnswerSheetGabarito.scope_type.in_(_BROAD_GABARITO_SCOPE_TYPES),
         )
-        for gab in broad_query.order_by(
-            AnswerSheetGabarito.created_at.desc()
-        ).limit(50).all():
+        if year_ids is not None:
+            broad_query = broad_query.filter(AnswerSheetGabarito.id.in_(list(year_ids)))
+        broad_rows = broad_query.order_by(AnswerSheetGabarito.created_at.desc())
+        if year is None:
+            broad_rows = broad_rows.limit(50)
+        for gab in broad_rows.all():
             by_id.setdefault(str(gab.id), gab)
 
     ordered = sorted(by_id.values(), key=lambda g: g.created_at or "", reverse=True)
-    return ordered[:50]
+    if year is None:
+        return ordered[:50]
+    return ordered
 
 
 def serialize_gabarito_for_mobile(gabarito: AnswerSheetGabarito) -> Dict[str, Any]:
@@ -136,6 +161,7 @@ def collect_gabaritos_for_school(
     school_id: str,
     gabarito_ids: Optional[Set[str]] = None,
     class_ids: Optional[Set[str]] = None,
+    year: Optional[int] = None,
 ) -> Tuple[Dict[str, Dict[str, Any]], List[Tuple[str, str]]]:
     """
     Coleta gabaritos ativos de uma escola e seus vínculos com alunos.
@@ -144,13 +170,14 @@ def collect_gabaritos_for_school(
         school_id: ID da escola
         gabarito_ids: IDs específicos de gabaritos a incluir (opcional, filtra)
         class_ids: IDs de turmas para filtrar alunos (opcional)
+        year: Ano letivo do pacote (opcional)
         
     Returns:
         Tupla (gabaritos_dict, student_gabarito_links)
         - gabaritos_dict: {gabarito_id: dados_serializados}
         - student_gabarito_links: [(student_id, gabarito_id), ...]
     """
-    gabaritos = _load_gabaritos_for_school(school_id, gabarito_ids)
+    gabaritos = _load_gabaritos_for_school(school_id, gabarito_ids, year=year)
     if not gabaritos:
         return {}, []
 

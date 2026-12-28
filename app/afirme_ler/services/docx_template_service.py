@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Gera o modelo DOCX de importação de questões do Afirme Educacional."""
+"""Gera o modelo DOCX de importação de questões do Afirme Alfabetização."""
 
 from __future__ import annotations
 
@@ -320,7 +320,7 @@ def build_questions_import_template(context: Dict[str, Any]) -> BytesIO:
 
     doc = Document()
 
-    _add_heading(doc, "Modelo de importação — Afirme Educacional")
+    _add_heading(doc, "Modelo de importação — Afirme Alfabetização")
     _add_muted(
         doc,
         "Preencha só o conteúdo entre os marcadores amarelos. "

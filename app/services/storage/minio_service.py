@@ -48,6 +48,7 @@ class MinIOService:
         'USER_UPLOADS': 'user-uploads',
         'PLAY_TV_RESOURCES': 'play-tv-resources',
         'AFIRME_READING_AUDIO': 'afirme-reading-audio',
+        'AO_VIVO': 'ao-vivo',
     }
     
     def __init__(self):

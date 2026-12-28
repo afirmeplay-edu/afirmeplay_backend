@@ -347,6 +347,8 @@ def create_app():
     from app.notifications import bp as notifications_bp
     from app.continuing_education import bp as continuing_education_bp, certificate_bp as continuing_education_certificate_bp
 
+    from app.ao_vivo import bp as ao_vivo_bp
+
     # Importar rotas de report_analysis (processamento assíncrono)
     from app.report_analysis import routes as report_analysis_routes
     
@@ -429,6 +431,7 @@ def create_app():
     app.register_blueprint(notifications_bp)
     app.register_blueprint(continuing_education_bp)
     app.register_blueprint(continuing_education_certificate_bp)
+    app.register_blueprint(ao_vivo_bp)
 
     from app.routes.mobile import mobile_bp
     app.register_blueprint(mobile_bp)

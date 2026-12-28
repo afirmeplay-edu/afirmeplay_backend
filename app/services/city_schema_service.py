@@ -15,6 +15,7 @@ from app.afirme_ler.ddl import (
     get_afirme_ler_evaluation_tables_ddl,
     get_afirme_ler_written_test_tables_ddl,
 )
+from app.ao_vivo.ddl import get_ao_vivo_tables_ddl
 from app.continuing_education.ddl import (
     get_continuing_education_certificates_ddl,
     get_continuing_education_tables_ddl,
@@ -1740,6 +1741,7 @@ def _get_city_tables_ddl(schema: str) -> str:
     certificate_artworks_block = get_certificate_artworks_table_ddl(schema)
     content_rewards_block = get_content_rewards_tables_ddl(schema)
     continuing_education_block = get_continuing_education_tables_ddl(schema) + get_continuing_education_certificates_ddl(schema)
+    ao_vivo_block = get_ao_vivo_tables_ddl(schema)
     # Uso de {schema} único; literais JSON como '{{}}' para .format()
     return f"""
 CREATE TABLE IF NOT EXISTS "{schema}".school (
@@ -2567,7 +2569,7 @@ CREATE TABLE IF NOT EXISTS "{schema}".coin_transactions (
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 COMMENT ON TABLE "{schema}".coin_transactions IS 'Transações de moedas dos alunos';
-""" + content_rewards_block + continuing_education_block + f"""
+""" + content_rewards_block + continuing_education_block + ao_vivo_block + f"""
 -- Compras da loja: por tenant (student_id do schema). Catálogo store_items fica em public.
 CREATE TABLE IF NOT EXISTS "{schema}".student_purchases (
     id VARCHAR PRIMARY KEY,

@@ -25,5 +25,6 @@ from app.afirme_ler.routes import (  # noqa: E402, F401
     written_tests_routes,
     acertos_niveis_routes,
 )
+from app.afirme_ler.Relatorios import routes as relatorios_routes  # noqa: E402, F401
 
 __all__ = ["bp", "AFIRME_LER_ROLES"]

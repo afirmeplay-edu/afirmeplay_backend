@@ -321,11 +321,16 @@ def refresh_correction_ica(row: ReadingWrittenTestCorrection) -> Dict[str, Any]:
     Matemática não usa ICA de alfabetização: limpa o bloco e retorna vazio
     (a correção objetiva segue normalmente).
     """
+    row.ica = _correction_ica(row)
+    return row.ica
+
+
+def _correction_ica(row: ReadingWrittenTestCorrection) -> Dict[str, Any]:
+    """Calcula o bloco ICA da correção sem alterar o registro."""
     written_test = db.session.get(ReadingWrittenTest, str(row.written_test_id))
     from app.afirme_ler.services.written_test_subject_rules import is_matematica
 
     if written_test is not None and is_matematica(written_test):
-        row.ica = {}
         return {}
 
     finalized = _is_finalized(row)
@@ -335,9 +340,7 @@ def refresh_correction_ica(row: ReadingWrittenTestCorrection) -> Dict[str, Any]:
         writing = row.writing or {}
         words = _as_int(writing.get("wordPoints"))
         text = _as_int(writing.get("textPoints"))
-    result = compute_ica_result(reading, words, text, finalized)
-    row.ica = result
-    return result
+    return compute_ica_result(reading, words, text, finalized)
 
 
 def _skills_by_id(skill_ids: List[str]) -> Dict[str, Skill]:
@@ -394,14 +397,25 @@ def _municipio_context() -> Dict[str, Optional[str]]:
     }
 
 
-def _ensure_ica(person: Dict[str, Any], correction: Optional[ReadingWrittenTestCorrection]) -> Dict[str, Any]:
+def _ensure_ica(
+    person: Dict[str, Any],
+    correction: Optional[ReadingWrittenTestCorrection],
+    persist: bool = True,
+) -> Dict[str, Any]:
     if correction is None:
         return compute_ica_result(None, None, None, False)
     # Sempre recalcula a partir dos pontos (proficiência = pontos/34×1000).
+    if not persist:
+        return _correction_ica(correction)
     return refresh_correction_ica(correction)
 
 
-def _load(written_test_id: str, filters: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+def _load(
+    written_test_id: str,
+    filters: Optional[Dict[str, Any]],
+    persist: bool = True,
+) -> Dict[str, Any]:
+    """Carrega o recorte ICA. Com persist=False, não altera nem grava correções."""
     filters = filters or {}
     written_test = db.session.get(ReadingWrittenTest, str(written_test_id))
     if written_test is None:
@@ -485,7 +499,7 @@ def _load(written_test_id: str, filters: Optional[Dict[str, Any]]) -> Dict[str, 
         correction = corrections.get(str(student.id))
         before = dict(correction.ica or {}) if correction is not None else {}
         before.pop("computed_at", None)
-        ica = _ensure_ica({}, correction)
+        ica = _ensure_ica({}, correction, persist=persist)
         after = dict(correction.ica or {}) if correction is not None else {}
         after.pop("computed_at", None)
         if correction is not None and before != after:
@@ -512,7 +526,7 @@ def _load(written_test_id: str, filters: Optional[Dict[str, Any]]) -> Dict[str, 
         }
         people.append(person)
 
-    if dirty:
+    if dirty and persist:
         db.session.commit()
 
     people.sort(key=lambda row: (row["student_name"].casefold(), row["student_id"]))
@@ -809,6 +823,10 @@ def ica_dashboard(written_test_id: str, filters: Optional[Dict[str, Any]] = None
 
 def skill_map(written_test_id: str, filters: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     loaded = _load(written_test_id, filters)
+    return _skill_map_from_loaded(written_test_id, loaded)
+
+
+def _skill_map_from_loaded(written_test_id: str, loaded: Dict[str, Any]) -> Dict[str, Any]:
     people = [row for row in loaded["people"] if row["finalized"]]
     attempts = len(people)
     grouped: Dict[str, Dict[str, Any]] = {}

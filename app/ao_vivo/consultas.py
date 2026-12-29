@@ -63,7 +63,7 @@ def listar_turmas(user: Dict[str, Any]) -> List[Dict[str, Any]]:
     return sorted(linhas, key=lambda x: (x["escola"]["nome"].lower(), x["serie"].lower(), x["nome"].lower()))
 
 
-def _imagem_de_exemplo(_bucket: str, _objeto: str) -> bytes:
+def imagem_de_exemplo(_bucket: str, _objeto: str) -> bytes:
     """Na lista basta saber que há imagem. As de verdade são lidas ao conferir."""
     saida = BytesIO()
     Image.new("RGB", (1, 1)).save(saida, "PNG")
@@ -81,8 +81,11 @@ def _sem_acento(coluna):
     return func.translate(func.lower(func.coalesce(coluna, "")), _ACENTOS, _SEM_ACENTOS)
 
 
-def listar_questoes(user: Dict[str, Any], city_id: str, filtros: Dict[str, Any]) -> Dict[str, Any]:
-    """Múltipla escolha de Matemática e Português, do 1º ao 9º ano, em páginas."""
+def questoes_do_jogo(user: Dict[str, Any], city_id: str, disciplina: Any = None, ano: Any = None):
+    """Múltipla escolha de Matemática e Português, do 1º ao 9º ano, no escopo da pessoa.
+
+    Devolve (query, {subject_id: disciplina}, {grade_id: ano}).
+    """
     disciplinas = {}
     for ident, nome in db.session.query(Subject.id, Subject.name).all():
         try:
@@ -90,15 +93,20 @@ def listar_questoes(user: Dict[str, Any], city_id: str, filtros: Dict[str, Any])
         except QuestaoRecusada:
             pass
     anos = {i: ano_da_serie(n) for i, n in db.session.query(Grade.id, Grade.name).all()}
-    pedida, ano = filtros.get("disciplina"), str(filtros.get("ano") or "")
     query = questoes_no_escopo(user, city_id).filter(
-        Question.subject_id.in_([i for i, n in disciplinas.items() if not pedida or n == pedida]),
-        Question.grade_level.in_([i for i, n in anos.items() if n and (not ano or str(n) == ano)]),
+        Question.subject_id.in_([i for i, n in disciplinas.items() if not disciplina or n == disciplina]),
+        Question.grade_level.in_([i for i, n in anos.items() if n and (not ano or str(n) == str(ano))]),
         Question.correct_answer.isnot(None), Question.correct_answer != "",
     )
     tipos = [t for (t,) in db.session.query(Question.question_type).distinct() if is_discursive_question(t)]
     if tipos:
         query = query.filter(or_(Question.question_type.is_(None), Question.question_type.notin_(tipos)))
+    return query, disciplinas, anos
+
+
+def listar_questoes(user: Dict[str, Any], city_id: str, filtros: Dict[str, Any]) -> Dict[str, Any]:
+    """Questões que o jogo aceita, em páginas."""
+    query, disciplinas, anos = questoes_do_jogo(user, city_id, filtros.get("disciplina"), filtros.get("ano"))
     if filtros.get("dificuldade"):
         query = query.filter(Question.difficulty_level == filtros["dificuldade"])
     if filtros.get("minhas") == "1":
@@ -122,7 +130,7 @@ def listar_questoes(user: Dict[str, Any], city_id: str, filtros: Dict[str, Any])
             "dificuldade": q.difficulty_level or "", "habilidade": codigos[str(q.id)], "motivo": "", "previa": None,
         }
         try:
-            item, _ = converter_questao(q, codigos[str(q.id)], None, _imagem_de_exemplo)
+            item, _ = converter_questao(q, codigos[str(q.id)], None, imagem_de_exemplo)
             linha["previa"] = {
                 "texto": item["texto"], "enunciado": item["enunciado"], "alternativas": item["alternativas"],
                 "gabarito": item["gabarito"], "imagens": len(item["imagens"]) + sum(map(bool, item["imagensAlternativas"])),

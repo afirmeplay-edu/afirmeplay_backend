@@ -119,6 +119,7 @@ def send_telegram_alert(
     cooldown: Optional[int] = None,
     background: bool = False,
     title: Optional[str] = None,
+    html_text: Optional[str] = None,
 ) -> bool:
     """
     Envia um alerta para o grupo do Telegram configurado.
@@ -135,6 +136,7 @@ def send_telegram_alert(
         cooldown: Segundos de cooldown para a chave; padrão _ALERT_COOLDOWN
         background: Envia em thread separada (retorna True se foi agendado)
         title: Tipo do erro exibido no título; padrão inferido da mensagem
+        html_text: Mensagem pronta em HTML (já escapada), enviada no lugar do formato padrão
     
     Returns:
         True se o alerta foi enviado (ou agendado) com sucesso, False caso contrário
@@ -171,6 +173,13 @@ def send_telegram_alert(
         logging.debug(f"Alerta Telegram suprimido por rate limit: {route_key}")
         return False
     
+    if html_text:
+        chunks = _pack_chunks([html_text])
+        if background:
+            threading.Thread(target=_deliver, args=(bot_token, group_id, chunks, route_key), daemon=True).start()
+            return True
+        return _deliver(bot_token, group_id, chunks, route_key)
+
     # Construir mensagem formatada
     # Usar emoji diferente baseado no tipo de erro
     error_lower = error_message.lower()

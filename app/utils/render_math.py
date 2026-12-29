@@ -24,6 +24,7 @@ import matplotlib
 
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
+from app.utils.matplotlib_lock import matplotlib_serializado
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +40,7 @@ _MATH_FONT_SIZE = 24
 _MATH_DPI = 200
 
 
+@matplotlib_serializado
 def _latex_to_png_bytes(latex: str, fontsize: float = _MATH_FONT_SIZE, dpi: int = _MATH_DPI) -> Optional[bytes]:
     latex = (latex or '').strip()
     if not latex:

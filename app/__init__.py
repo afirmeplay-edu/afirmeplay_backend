@@ -51,6 +51,8 @@ def create_app():
                 "X-City-ID",      # Header para admin especificar cidade por UUID
                 "X-City-Slug",   # Header para admin especificar cidade por slug
                 "X-Device-Id",   # API mobile offline-first
+                "X-Painel",      # Sala online do Ao Vivo (professor)
+                "X-Jogador",     # Sala online do Ao Vivo (aluno)
             ],
             "expose_headers": ["Authorization"],
             "supports_credentials": True
@@ -165,6 +167,9 @@ def create_app():
     @app.before_request
     def handle_tenant_resolution():
         """Middleware de resolução de contexto de tenant (cidade/município)"""
+        # A sala online autentica pela credencial da própria sala e não usa o banco.
+        if request.blueprint == "ao_vivo_sala":
+            return None
         return tenant_middleware()
     
     @app.teardown_appcontext
@@ -347,7 +352,9 @@ def create_app():
     from app.notifications import bp as notifications_bp
     from app.continuing_education import bp as continuing_education_bp, certificate_bp as continuing_education_certificate_bp
 
+    from app.ao_vivo import PREFIXO_SALA as ao_vivo_sala_prefixo
     from app.ao_vivo import bp as ao_vivo_bp
+    from app.ao_vivo import sala_bp as ao_vivo_sala_bp
 
     # Importar rotas de report_analysis (processamento assíncrono)
     from app.report_analysis import routes as report_analysis_routes
@@ -432,6 +439,9 @@ def create_app():
     app.register_blueprint(continuing_education_bp)
     app.register_blueprint(continuing_education_certificate_bp)
     app.register_blueprint(ao_vivo_bp)
+    app.register_blueprint(ao_vivo_sala_bp)
+    from app.utils.limite_concorrencia import registrar_limite_rest
+    registrar_limite_rest(app, [ao_vivo_sala_prefixo + "/"])
 
     from app.routes.mobile import mobile_bp
     app.register_blueprint(mobile_bp)

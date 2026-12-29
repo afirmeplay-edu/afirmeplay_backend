@@ -12,7 +12,7 @@ import tempfile
 import uuid
 import zipfile
 from datetime import datetime, timedelta
-from typing import Any, BinaryIO, Dict, Iterable, List, Tuple
+from typing import Any, BinaryIO, Dict, Iterable, List, Optional, Tuple
 from urllib.parse import urlsplit
 
 from minio.error import S3Error
@@ -65,8 +65,8 @@ def agora() -> datetime:
     return datetime.utcnow().replace(microsecond=0)
 
 
-def _baixar_imagem():
-    """Cliente único por pacote, criado só se houver imagem."""
+def baixador_de_imagens():
+    """Cliente único por pedido, criado só se houver imagem."""
     servico = None
 
     def baixar(bucket: str, objeto: str) -> bytes:
@@ -77,21 +77,33 @@ def _baixar_imagem():
     return baixar
 
 
-def _ler_pedido(dados: Any) -> Tuple[uuid.UUID, List[str], int]:
-    dados = dados if isinstance(dados, dict) else {}
-    turma_id = ensure_uuid(dados.get("class_id"))
-    if not turma_id:
-        raise AoVivoErro("Informe a turma.")
+def _ler_ids(dados: Dict[str, Any]) -> List[str]:
     ids = dados.get("question_ids")
     if not isinstance(ids, list) or not ids or not all(isinstance(i, str) and i.strip() for i in ids):
         raise AoVivoErro("Escolha pelo menos uma questão.")
     ids = list(dict.fromkeys(i.strip() for i in ids))
     if len(ids) > MAX_QUESTOES:
         raise AoVivoErro(f"Escolha até {MAX_QUESTOES} questões.")
+    return ids
+
+
+def _ler_pedido(dados: Any) -> Tuple[uuid.UUID, List[str], int]:
+    dados = dados if isinstance(dados, dict) else {}
+    turma_id = ensure_uuid(dados.get("class_id"))
+    if not turma_id:
+        raise AoVivoErro("Informe a turma.")
+    ids = _ler_ids(dados)
     dias = dados.get("validade_dias", VALIDADE_PADRAO)
     if type(dias) is not int or not 1 <= dias <= VALIDADE_MAXIMA:
         raise AoVivoErro(f"A validade deve ser de 1 a {VALIDADE_MAXIMA} dias.")
     return turma_id, ids, dias
+
+
+def aluno_da_conta(user: Dict[str, Any]) -> Student:
+    aluno = Student.query_ativos().filter(Student.user_id == user["id"]).first()
+    if not aluno:
+        raise AoVivoErro("Aluno não encontrado.", 404)
+    return aluno
 
 
 def questoes_no_escopo(user: Dict[str, Any], city_id: str):
@@ -123,6 +135,49 @@ def codigos_de_habilidade(questoes: Iterable[Question]) -> Dict[str, str]:
     return saida
 
 
+def _carregar_questoes(user: Dict[str, Any], city_id: str, ids: List[str]) -> Tuple[Dict[str, Question], Dict[str, str]]:
+    """({id: questão}, {id: habilidade}) das que a pessoa pode ver."""
+    query = questoes_no_escopo(user, city_id).options(joinedload(Question.subject), joinedload(Question.grade))
+    visiveis = {str(q.id): q for q in query.filter(Question.id.in_(ids)).all()}
+    return visiveis, codigos_de_habilidade(visiveis.values())
+
+
+def soltar_conexao() -> None:
+    """Devolve a conexão antes de baixar imagens e o programa, para não esbarrar no limite
+    de transação parada (PG_IDLE_IN_TX_SESSION_TIMEOUT_MS). Tudo do banco já deve ter sido lido."""
+    db.session.expunge_all()
+    db.session.rollback()
+
+
+def _converter_questoes(
+    ids: List[str], visiveis: Dict[str, Question], habilidades: Dict[str, str], ano_da_turma: Optional[int]
+) -> Tuple[List[dict], List[dict], List[dict]]:
+    """Devolve (questões no formato do jogo, recusadas, avisos)."""
+    baixar = baixador_de_imagens()
+    questoes, recusadas, avisos = [], [], []
+    for i in ids:
+        try:
+            if i not in visiveis:
+                raise QuestaoRecusada("Questão não encontrada ou sem permissão.")
+            questao, notas = converter_questao(visiveis[i], habilidades[i], ano_da_turma, baixar)
+            questoes.append(questao)
+            avisos += [{"question_id": i, "aviso": n} for n in notas]
+        except QuestaoRecusada as exc:
+            recusadas.append({"question_id": i, "motivo": str(exc)})
+    return questoes, recusadas, avisos
+
+
+def questoes_para_equipes(user: Dict[str, Any], city_id: str, dados: Any) -> Dict[str, Any]:
+    """Questões completas, com gabarito, para o jogo em um único aparelho. Não grava nada."""
+    ids = _ler_ids(dados if isinstance(dados, dict) else {})
+    visiveis, habilidades = _carregar_questoes(user, city_id, ids)
+    soltar_conexao()
+    questoes, recusadas, avisos = _converter_questoes(ids, visiveis, habilidades, None)
+    corpo = {"questoes": questoes, "recusadas": recusadas, "avisos": avisos}
+    validar_tamanho(corpo)  # mesmo limite de tamanho da sala
+    return corpo
+
+
 def montar_pacote(user: Dict[str, Any], city_id: str, dados: Any) -> Tuple[Dict[str, Any], List[dict], List[dict]]:
     """Devolve (pacote sem credencial de envio, questões recusadas, avisos)."""
     turma_id, ids, dias = _ler_pedido(dados)
@@ -137,9 +192,7 @@ def montar_pacote(user: Dict[str, Any], city_id: str, dados: Any) -> Tuple[Dict[
     if len(alunos) > MAX_ALUNOS:
         raise AoVivoErro(f"O jogo aceita até {MAX_ALUNOS} alunos por turma.", 422)
 
-    query = questoes_no_escopo(user, city_id).options(joinedload(Question.subject), joinedload(Question.grade))
-    visiveis = {str(q.id): q for q in query.filter(Question.id.in_(ids)).all()}
-    habilidades = codigos_de_habilidade(visiveis.values())
+    visiveis, habilidades = _carregar_questoes(user, city_id, ids)
     escola = School.query.filter(School.id == turma.school_id).first() if turma.school_id else None
     municipio = db.session.get(City, str(city_id))
     professor = db.session.get(User, user["id"])
@@ -149,22 +202,8 @@ def montar_pacote(user: Dict[str, Any], city_id: str, dados: Any) -> Tuple[Dict[
         return {"id": str(ident or ""), "nome": (objeto.name if objeto else "") or ""}
 
     ano_da_turma = ano_da_serie(turma.grade.name) if turma.grade else None
-    # Tudo do banco já foi lido. Devolve a conexão antes de baixar imagens e o programa,
-    # para não esbarrar no limite de transação parada (PG_IDLE_IN_TX_SESSION_TIMEOUT_MS).
-    db.session.expunge_all()
-    db.session.rollback()
-
-    baixar = _baixar_imagem()
-    questoes, recusadas, avisos = [], [], []
-    for i in ids:
-        try:
-            if i not in visiveis:
-                raise QuestaoRecusada("Questão não encontrada ou sem permissão.")
-            questao, notas = converter_questao(visiveis[i], habilidades[i], ano_da_turma, baixar)
-            questoes.append(questao)
-            avisos += [{"question_id": i, "aviso": n} for n in notas]
-        except QuestaoRecusada as exc:
-            recusadas.append({"question_id": i, "motivo": str(exc)})
+    soltar_conexao()
+    questoes, recusadas, avisos = _converter_questoes(ids, visiveis, habilidades, ano_da_turma)
 
     pacote = {
         "formato": FORMATO,
@@ -191,6 +230,10 @@ def _bytes_do_pacote(pacote: Dict[str, Any]) -> bytes:
     return conteudo
 
 
+def validar_tamanho(pacote: Dict[str, Any]) -> int:
+    return len(_bytes_do_pacote(pacote))
+
+
 def conferir(user: Dict[str, Any], city_id: str, dados: Any) -> Dict[str, Any]:
     """Mostra o que entraria no pacote, sem gravar nem gerar arquivo."""
     pacote, recusadas, avisos = montar_pacote(user, city_id, dados)
@@ -198,7 +241,7 @@ def conferir(user: Dict[str, Any], city_id: str, dados: Any) -> Dict[str, Any]:
         "turma": pacote["turma"],
         "alunos": len(pacote["alunos"]),
         "questoes": len(pacote["questoes"]),
-        "tamanho_bytes": len(_bytes_do_pacote(pacote)),
+        "tamanho_bytes": validar_tamanho(pacote),
         "recusadas": recusadas,
         "avisos": avisos,
     }
@@ -230,12 +273,24 @@ def _zip_com_programa(conteudo: bytes) -> BinaryIO:
         raise
 
 
+def endereco_local(url: str) -> bool:
+    host = urlsplit(url).hostname or ""
+    return host in ("localhost", "127.0.0.1") or host.endswith(".localhost")
+
+
+def endereco_da_api(api_url: str) -> str:
+    """Endereço público da API. Em acesso local, vale o da própria requisição."""
+    publica = (os.getenv("PUBLIC_API_BASE_URL") or "").strip().rstrip("/")
+    if not publica or (endereco_local(publica) and endereco_local(api_url)):
+        return api_url.rstrip("/")
+    return publica
+
+
 def _endereco_de_envio(api_url: str) -> str:
     """O programa só envia dados de alunos por HTTPS. Melhor avisar aqui do que depois do jogo."""
-    base = (os.getenv("AO_VIVO_API_URL") or api_url).rstrip("/")
-    partes = urlsplit(base)
-    if partes.scheme != "https" and partes.hostname not in ("localhost", "127.0.0.1"):
-        logger.error("Ao Vivo: defina AO_VIVO_API_URL com o endereço https público da API.")
+    base = endereco_da_api(api_url)
+    if urlsplit(base).scheme != "https" and not endereco_local(base):
+        logger.error("Ao Vivo: defina PUBLIC_API_BASE_URL com o endereço https público da API.")
         raise AoVivoErro("O envio de resultados não está configurado. Avise o suporte.", 503)
     return f"{base}/ao-vivo/resultados"
 

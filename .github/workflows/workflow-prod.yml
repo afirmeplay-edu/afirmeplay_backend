@@ -53,6 +53,21 @@ jobs:
                   export APP_ENV=${{ secrets.APP_ENV }}
                   export PUBLIC_API_BASE_URL=${{ secrets.PUBLIC_API_BASE_URL }}
                   export SUBDOMAIN_MODE=${{ secrets.SUBDOMAIN_MODE }}
+                  # Ao Vivo: limites opcionais dos alertas da sala online
+                  export AO_VIVO_ALERTA_OPERACAO_MS=${{ vars.AO_VIVO_ALERTA_OPERACAO_MS }}
+                  export AO_VIVO_ALERTA_LATENCIA_MS=${{ vars.AO_VIVO_ALERTA_LATENCIA_MS }}
+                  export AO_VIVO_ALERTA_REDIS_MS=${{ vars.AO_VIVO_ALERTA_REDIS_MS }}
+                  export AO_VIVO_ALERTA_FILA_MS=${{ vars.AO_VIVO_ALERTA_FILA_MS }}
+                  export AO_VIVO_ALERTA_CONEXOES=${{ vars.AO_VIVO_ALERTA_CONEXOES }}
+                  export AO_VIVO_ALERTA_THREADS_PCT=${{ vars.AO_VIVO_ALERTA_THREADS_PCT }}
+                  export AO_VIVO_ALERTA_CPU_PCT=${{ vars.AO_VIVO_ALERTA_CPU_PCT }}
+                  export AO_VIVO_ALERTA_MEMORIA_MB=${{ vars.AO_VIVO_ALERTA_MEMORIA_MB }}
+                  export AO_VIVO_ALERTA_OCORRENCIAS=${{ vars.AO_VIVO_ALERTA_OCORRENCIAS }}
+                  export AO_VIVO_ALERTA_ERROS=${{ vars.AO_VIVO_ALERTA_ERROS }}
+                  export AO_VIVO_ALERTA_RECUSAS=${{ vars.AO_VIVO_ALERTA_RECUSAS }}
+                  export AO_VIVO_ALERTA_RECONEXOES=${{ vars.AO_VIVO_ALERTA_RECONEXOES }}
+                  export AO_VIVO_ALERTA_JANELA_S=${{ vars.AO_VIVO_ALERTA_JANELA_S }}
+                  export AO_VIVO_ALERTA_INTERVALO_S=${{ vars.AO_VIVO_ALERTA_INTERVALO_S }}
 
                   docker compose -f docker-compose.prod.yml pull backend-prod celery
                   docker compose -f docker-compose.prod.yml up -d --force-recreate --no-deps backend-prod celery

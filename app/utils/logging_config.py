@@ -5,7 +5,30 @@ Logs são enviados para o terminal (stdout) para facilitar debug em desenvolvime
 
 import logging
 import sys
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from flask import current_app
+
+# Fuso usado só para escrever o horário dos logs. O restante do processo segue no fuso do sistema.
+try:
+    LOG_TIMEZONE = ZoneInfo("America/Maceio")
+except ZoneInfoNotFoundError:
+    LOG_TIMEZONE = timezone(timedelta(hours=-3))
+
+
+def _format_log_time(self, record, datefmt=None):
+    """Substitui logging.Formatter.formatTime, mantendo o formato de cada formatador."""
+    moment = datetime.fromtimestamp(record.created, LOG_TIMEZONE)
+    if datefmt:
+        return moment.strftime(datefmt)
+    text = moment.strftime(self.default_time_format)
+    if self.default_msec_format:
+        text = self.default_msec_format % (text, record.msecs)
+    return text
+
+
+# Aplicado na importação para valer também nos formatadores do Gunicorn e do Celery.
+logging.Formatter.formatTime = _format_log_time
 
 
 def setup_logging(app=None):

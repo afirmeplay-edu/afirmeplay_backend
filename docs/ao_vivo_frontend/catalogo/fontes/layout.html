@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="pt-BR"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#743cce"><title>AfirmePlay • Jogos do Conhecimento</title>
+<style>
+@font-face{font-family:Nunito;src:url(data:font/ttf;base64,@@reg@@) format('truetype');font-weight:400;font-display:swap}
+@font-face{font-family:Nunito;src:url(data:font/ttf;base64,@@bold@@) format('truetype');font-weight:600 1000;font-display:swap}
+@@css@@
+@@penCss@@
+</style>
+</head><body>
+<svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" style="position:absolute;pointer-events:none" aria-hidden="true"><defs><image id="sheet" width="1536" height="1024" href="data:image/webp;base64,@@art@@"/><image id="sheet2" width="1536" height="1024" href="data:image/webp;base64,@@novos@@"/></defs></svg>
+<div id="root"></div>
+<dialog id="modal" aria-labelledby="dlgtitle"></dialog>
+<div id="toast" role="status" aria-live="polite"></div>
+<input type="file" id="arquivo" hidden accept=".json,application/json,.docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document">
+<script type="application/json" id="data">@@data@@</script>
+<script>
+(()=>{'use strict';
+@@pen@@
+@@js@@
+})();
+</script>
+<!-- Nunito • Licença da fonte
+@@ofl@@
+-->
+</body></html>

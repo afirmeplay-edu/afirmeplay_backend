@@ -126,6 +126,23 @@ services:
       PUBLIC_API_BASE_URL: ${PUBLIC_API_BASE_URL}
       SUBDOMAIN_MODE: ${SUBDOMAIN_MODE}
 
+      # Ao Vivo: alertas da sala online
+      AO_VIVO_AMBIENTE: prod
+      AO_VIVO_ALERTA_OPERACAO_MS: ${AO_VIVO_ALERTA_OPERACAO_MS:-1500}
+      AO_VIVO_ALERTA_LATENCIA_MS: ${AO_VIVO_ALERTA_LATENCIA_MS:-2000}
+      AO_VIVO_ALERTA_REDIS_MS: ${AO_VIVO_ALERTA_REDIS_MS:-250}
+      AO_VIVO_ALERTA_FILA_MS: ${AO_VIVO_ALERTA_FILA_MS:-1000}
+      AO_VIVO_ALERTA_CONEXOES: ${AO_VIVO_ALERTA_CONEXOES:-1000}
+      AO_VIVO_ALERTA_THREADS_PCT: ${AO_VIVO_ALERTA_THREADS_PCT:-85}
+      AO_VIVO_ALERTA_CPU_PCT: ${AO_VIVO_ALERTA_CPU_PCT:-90}
+      AO_VIVO_ALERTA_MEMORIA_MB: ${AO_VIVO_ALERTA_MEMORIA_MB:-1500}
+      AO_VIVO_ALERTA_OCORRENCIAS: ${AO_VIVO_ALERTA_OCORRENCIAS:-5}
+      AO_VIVO_ALERTA_ERROS: ${AO_VIVO_ALERTA_ERROS:-1}
+      AO_VIVO_ALERTA_RECUSAS: ${AO_VIVO_ALERTA_RECUSAS:-20}
+      AO_VIVO_ALERTA_RECONEXOES: ${AO_VIVO_ALERTA_RECONEXOES:-10}
+      AO_VIVO_ALERTA_JANELA_S: ${AO_VIVO_ALERTA_JANELA_S:-60}
+      AO_VIVO_ALERTA_INTERVALO_S: ${AO_VIVO_ALERTA_INTERVALO_S:-600}
+
     ports:
       - "5000:5000"
     networks:
@@ -136,7 +153,12 @@ services:
       minio:
         condition: service_healthy
     restart: unless-stopped
-    command: gunicorn --bind 0.0.0.0:5000 --workers 4 --timeout 120 run:app
+    ulimits:
+      nofile:
+        soft: 8192
+        hard: 8192
+    stop_grace_period: 15s
+    command: gunicorn -c gunicorn.conf.py run:app
 
   # Celery Worker
   celery:

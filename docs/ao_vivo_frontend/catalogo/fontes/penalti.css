@@ -1,0 +1,50 @@
+.pen-palco{display:block;position:relative;width:100%;min-height:220px;max-height:440px;aspect-ratio:1000/440;overflow:hidden;isolation:isolate;border-radius:20px;background:#139aec;container-type:inline-size}
+.pen-campo{position:absolute;height:100%;aspect-ratio:1000/440;top:0;left:50%;transform:translateX(-50%)}
+.pen-campo .pen-cena{display:block;width:100%;height:100%;max-width:none;max-height:none;fill:initial;stroke:none}
+.pen-palco button.pen-alvo{position:absolute;top:28%;transform:translate(-50%,-50%);box-sizing:border-box;display:flex;align-items:center;justify-content:center;gap:7px;width:16.5%;max-width:153px;height:12%;min-height:40px;min-width:0;max-height:50px;padding:0 2px;color:white;letter-spacing:0;line-height:1.05;font-family:inherit;font-size:clamp(13px,2cqw,18px);font-weight:800;border-radius:100px;border:2px solid white;background:linear-gradient(175deg,#259fff 1%,#0962eb 52%,#1146cc 98%);box-shadow:0 4px 0 #06287e,0 6px 13px #01235988,inset 0 2px 0 #ffffff4d;text-shadow:0 1px 2px #00339b;cursor:pointer;touch-action:manipulation;transition:background .16s,transform .16s}
+.pen-palco button.pen-alvo:is(:hover,:focus-visible){background:linear-gradient(#fffa92,#ffcc20);color:#133372;text-shadow:none;box-shadow:0 4px 0 #ce681a,0 8px 18px #07469c55;transform:translate(-50%,-54%)}
+.pen-palco button.pen-alvo:active{transform:translate(-50%,-44%);box-shadow:0 2px 0 #07287e}
+.pen-palco button.pen-alvo:focus-visible{outline:3px solid #05143f;outline-offset:4px}
+.pen-mira{display:none;flex:0 0 auto;width:16px;height:16px;box-sizing:border-box;border:2px solid currentColor;border-radius:50%;position:relative}
+.pen-mira:after{content:"";position:absolute;inset:3px;border-radius:50%;background:currentColor}
+@container (max-width:670px){.pen-palco button.pen-alvo{top:25.2%;min-height:38px}}
+@container (min-width:720px){.pen-mira{display:block}}
+.pen-goleiro,.pen-braco,.pen-chute,.pen-flash,.pen-respira,.pen-sombra-g,.pen-sombra-b{transform-origin:0 0;transform-box:view-box}
+.pen-pronto .pen-respira{animation:pen-respira 1.15s ease-in-out infinite alternate}
+.pen-pronto .pen-braco{animation:pen-prepara .85s ease-in-out infinite alternate}
+.pen-palco:is(.pen-gol,.pen-defesa) .pen-goleiro{transform:translate(var(--pen-gx),var(--pen-gy)) rotate(var(--pen-ang))}
+.pen-palco:is(.pen-gol,.pen-defesa) .pen-braco{transform:rotate(calc(var(--pen-a) + var(--pen-repouso))) scaleX(1)}
+.pen-palco:is(.pen-gol,.pen-defesa) .pen-sombra-g{transform:translateX(var(--pen-gx)) scaleX(1.2);opacity:.65}
+.pen-palco:is(.pen-gol,.pen-defesa) .pen-sombra-b{opacity:0}
+.pen-flash{opacity:0}
+.pen-gol .pen-chute{transform:translate(var(--pen-queda),-126px) scale(.54) rotate(var(--pen-rot))}
+.pen-defesa .pen-chute{transform:translate(var(--pen-rebate),-58px) scale(.86) rotate(var(--pen-rot))}
+.pen-anima .pen-sombra-b{animation:pen-some .36s ease-out both}
+.pen-anima .pen-sombra-g{animation:pen-pulo .5s .12s ease-out both}
+.pen-anima .pen-goleiro{animation:pen-salto .65s .08s ease-out both}
+.pen-anima .pen-braco{animation:pen-luva .83s .14s ease-out both}
+.pen-anima .pen-flash{animation:pen-estalo .45s .56s ease-out both}
+.pen-anima.pen-gol .pen-chute{animation:pen-gol 1s linear both}
+.pen-anima.pen-defesa .pen-chute{animation:pen-rebate 1s linear both}
+@keyframes pen-prepara{from{transform:rotate(3deg)}to{transform:rotate(-7deg)}}
+@keyframes pen-respira{from{transform:translate(-3px,0)}to{transform:translate(3px,3px) scale(1,.96)}}
+@keyframes pen-some{from{opacity:1}to{opacity:0}}
+@keyframes pen-salto{0%{transform:translate(0,0) rotate(0)}13%{transform:translate(0,4px)}85%{transform:translate(var(--pen-gx),calc(var(--pen-gy) - 8px)) rotate(var(--pen-ang))}100%{transform:translate(var(--pen-gx),var(--pen-gy)) rotate(var(--pen-ang))}}
+@keyframes pen-pulo{0%{transform:none;opacity:1}100%{transform:translateX(var(--pen-gx)) scaleX(1.2);opacity:.65}}
+@keyframes pen-luva{0%{transform:rotate(0) scaleX(1)}55%,65%{transform:rotate(var(--pen-a)) scaleX(var(--pen-alcance))}100%{transform:rotate(calc(var(--pen-a) + var(--pen-repouso))) scaleX(1)}}
+@keyframes pen-gol{
+ 0%{transform:translate(0,0) scale(1) rotate(0)}
+ 24%{transform:translate(calc(var(--pen-x)*.48),-126px) scale(.75) rotate(calc(var(--pen-rot)*.38))}
+ 58%{transform:translate(var(--pen-x),var(--pen-y)) scale(.5) rotate(calc(var(--pen-rot)*.76))}
+ 62%{transform:translate(var(--pen-x),calc(var(--pen-y) + 4px)) scale(.45) rotate(calc(var(--pen-rot)*.79));animation-timing-function:ease-in}
+ 90%{transform:translate(var(--pen-queda),-124px) scale(.54) rotate(calc(var(--pen-rot)*.93))}
+ 96%{transform:translate(var(--pen-queda),-133px) scale(.54) rotate(calc(var(--pen-rot)*.97))}
+ 100%{transform:translate(var(--pen-queda),-126px) scale(.54) rotate(var(--pen-rot))}}
+@keyframes pen-rebate{
+ 0%{transform:translate(0,0) scale(1) rotate(0)}
+ 24%{transform:translate(calc(var(--pen-x)*.48),-126px) scale(.75) rotate(calc(var(--pen-rot)*.38))}
+ 58%{transform:translate(var(--pen-x),var(--pen-y)) scale(.54) rotate(calc(var(--pen-rot)*.76))}
+ 63%{transform:translate(var(--pen-x),var(--pen-y)) scale(.63,.48) rotate(calc(var(--pen-rot)*.8));animation-timing-function:ease-in}
+ 100%{transform:translate(var(--pen-rebate),-58px) scale(.86) rotate(var(--pen-rot))}}
+@keyframes pen-estalo{from{opacity:0;transform:scale(.3)}21%{opacity:1;transform:scale(.74)}to{opacity:0;transform:scale(1.65)}}
+@media(prefers-reduced-motion:reduce){.pen-palco *{animation:none!important;transition:none!important}}

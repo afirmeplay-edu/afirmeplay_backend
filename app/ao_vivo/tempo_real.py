@@ -487,9 +487,16 @@ def _aluno(corpo: Dict[str, Any]) -> estado.Acesso:
 @_rota("responder", "resposta")
 def responder(corpo):
     quem = _aluno(corpo)
-    estado.responder(quem.codigo, quem.id, quem.jogador, corpo.get("indice"), corpo.get("letra"))
+    estado.responder(quem.codigo, quem.id, quem.jogador, corpo.get("indice"), corpo.get("letra"), corpo.get("rota"))
     monitoramento.contar("respostas")
     return _json({"ok": True})
+
+
+@bp.route("/api/ajuda", methods=["POST"])
+@_rota("ajuda", "resposta")
+def ajuda(corpo):
+    quem = _aluno(corpo)
+    return _json({"ok": True, "eliminadas": estado.ajuda(quem.codigo, quem.id, quem.jogador, corpo.get("indice"))})
 
 
 @bp.route("/api/jogar", methods=["POST"])
@@ -500,13 +507,28 @@ def jogar(corpo):
     return _json({"ok": True})
 
 
+def _avancar(sala, corpo):
+    if sala.dados.get("jogo", -1) >= 11:
+        sala.avancar(corpo.get("porPessoa"))
+    else:
+        sala.avancar()
+
+
+def _nova(sala, nome):
+    if not hasattr(sala, nome):
+        raise SalaErro("Ação desconhecida.")
+    return getattr(sala, nome)
+
+
 _ACOES = {
-    "avancar": lambda s, b: s.avancar(),
+    "avancar": _avancar,
     "fechar": lambda s, b: s.fechar(),
     "jogo": lambda s, b: s.abrir_jogo(),
     "encerrarJogo": lambda s, b: s.encerrar_jogo(),
     "finalizar": lambda s, b: s.finalizar(),
     "remover": lambda s, b: s.remover(b.get("token")),
+    "maisTempo": lambda s, b: _nova(s, "mais_tempo")(),
+    "sortear": lambda s, b: _nova(s, "sortear")(b.get("n")),
 }
 
 

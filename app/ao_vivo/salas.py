@@ -79,6 +79,7 @@ def criar(user: Dict[str, Any], city_id: str, dados: Any) -> Dict[str, Any]:
             segundos=dados.get("segundos", 30), jogo=dados.get("jogo", -1),
             duracao_jogo=dados.get("duracao_jogo", 25), valor_estrela=dados.get("valor_estrela", 10),
             escola=pacote["escola"]["id"], turma=pacote["turma"]["id"],
+            por_pessoa=dados.get("por_pessoa", dados.get("porPessoa")),
         )
     return {
         **sala, "url": url, "turma": pacote["turma"], "alunos": len(pacote["alunos"]),

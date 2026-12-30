@@ -476,6 +476,56 @@ def test_jogos_pelo_redis(sala_http, g):
     assert e["fechado"] and e["minhaVez"]["pronto"] and e["eu"]["bonus"] == e["minhaVez"]["estrelas"] * 10
 
 
+def _quatro(n, **extra):
+    return {**questao(n, **extra), "alternativas": ["1", "2", "3", "4"], "gabarito": "B"}
+
+
+def test_quiz_relampago_pelo_redis(sala_http):
+    s = nova(jogo=12, questoes=[_quatro(1), _quatro(2)])
+    h = jogador(s)
+    assert controle(sala_http, s, "avancar", -1, "espera").status_code == 200
+    visao = estado.ler(s["codigo"]).sala.estado()
+    assert visao["jogo"] == 12 and visao["gabarito"] is None and visao["nomeJogo"] == "Quiz Relâmpago"
+    assert post(sala_http, "responder", h, codigo=s["codigo"], indice=0, letra="B").status_code == 200
+    assert controle(sala_http, s, "fechar", 0, "pergunta").status_code == 200
+    e = estado.ler(s["codigo"]).sala.estado()
+    assert e["fase"] == "correcao" and e["gabarito"] == "B" and e["ranking"][0]["acertos"] == 1
+    assert controle(sala_http, s, "jogo", 0, "correcao").status_code == 400
+    assert post(sala_http, "ajuda", h, codigo=s["codigo"], indice=0).status_code == 400
+
+
+def test_bingo_e_milhao_pelo_redis(sala_http):
+    bingo = [_quatro(i, gabarito="ABCD"[i % 4]) for i in range(9)]
+    with pytest.raises(RegraErro):
+        nova(jogo=11, questoes=bingo[:8])
+    s = nova(jogo=11, questoes=bingo)
+    h = jogador(s)
+    controle(sala_http, s, "avancar", -1, "espera")
+    post(sala_http, "responder", h, codigo=s["codigo"], indice=0, letra="A")
+    assert controle(sala_http, s, "fechar", 0, "pergunta").status_code == 200
+    e = estado.ler(s["codigo"]).sala.estado()
+    assert (e["fase"], e["indice"], e["gabarito"]) == ("pergunta", 1, None)
+    estado.alterar(s["codigo"], estado.ler(s["codigo"]).id, lambda r: r.sala.dados.update(prazo=estado.agora() - 1))
+    estado.expirar(s["codigo"], estado.ler(s["codigo"]).id)
+    assert estado.ler(s["codigo"]).sala.estado()["tempoEsgotado"]
+    assert controle(sala_http, s, "maisTempo", 1, "pergunta").status_code == 200
+    assert not estado.ler(s["codigo"]).sala.estado()["tempoEsgotado"]
+
+    estado.apagar(estado.ler(s["codigo"]))
+    m = nova(jogo=14, questoes=[_quatro(1), _quatro(2), _quatro(3), _quatro(4)], alunos=ALUNOS)
+    ha, hb = jogador(m, "ana"), jogador(m, "bia")
+    controle(sala_http, m, "avancar", -1, "espera")
+    visao = estado.ler(m["codigo"]).sala.estado()
+    assert visao["turno"]["porPessoa"] == 2 and visao["total"] == 4
+    dono = visao["turno"]["nome"]
+    outro = hb if dono == "Ana" else ha
+    titular = ha if dono == "Ana" else hb
+    assert post(sala_http, "responder", outro, codigo=m["codigo"], indice=0, letra="B").status_code == 400
+    ajuda = post(sala_http, "ajuda", titular, codigo=m["codigo"], indice=0)
+    assert ajuda.status_code == 200 and len(ajuda.get_json()["eliminadas"]) == 2
+    assert post(sala_http, "responder", titular, codigo=m["codigo"], indice=0, letra="B").status_code == 200
+
+
 def test_jogadas_simultaneas(r):
     s = nova(alunos=_turma(30), jogo=2)
     hs = [jogador(s, f"a{i}") for i in range(30)]

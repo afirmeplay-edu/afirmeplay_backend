@@ -90,7 +90,7 @@ O professor conduz e cada aluno joga no próprio aparelho. Tudo roda no próprio
 {"class_id": "uuid", "question_ids": ["uuid"], "titulo": "Desafio do 5º A", "segundos": 30, "jogo": 0, "duracao_jogo": 25, "valor_estrela": 10}
 ```
 
-  Só `class_id` e `question_ids` (1 a 40) são obrigatórios. `segundos`: 5 a 300. `jogo`: -1 (quiz clássico, padrão) ou 0 a 10, na ordem de `JOGOS` em `app/ao_vivo/rodadas.py`. `duracao_jogo`: 10 a 120. `valor_estrela`: 5, 10, 15 ou 20.
+  Só `class_id` e `question_ids` (1 a 40) são obrigatórios. `segundos`: 5 a 300. `jogo`: -1 (quiz clássico, padrão), 0 a 10 na ordem de `JOGOS` em `app/ao_vivo/rodadas.py`, ou 11 a 15 (Bingo dos Descritores, Quiz Relâmpago, Duelo de Saberes, Rumo ao Milhão, Expedição do Saber). `duracao_jogo`: 10 a 120. `valor_estrela`: 5, 10, 15 ou 20. O bingo exige exatamente 9 questões, cada uma com 4 alternativas. `por_pessoa` (1 a 40) vale só no Rumo ao Milhão; se o professor não informar, a sala usa o máximo possível na hora de começar.
 - `GET /ao-vivo/salas`: `{"sala": null}` ou a sala aberta da pessoa, com `codigo`, `token` e `url`. Serve para voltar depois de atualizar a página.
 - `POST /ao-vivo/salas/entrar` (aluno) com `{"codigo": "123456"}`: devolve `codigo`, `token`, `url`, `nome` e `titulo`. Entrar de novo devolve o mesmo lugar, com os mesmos pontos, mesmo com a partida em andamento.
 
@@ -107,13 +107,14 @@ O professor conduz e cada aluno joga no próprio aparelho. Tudo roda no próprio
 Cabeçalho `X-Painel: <token>` para o professor ou `X-Jogador: <token>` para o aluno. Não envie o login do Afirme Play. Os caminhos abaixo são relativos a `url`, e o estado é o mesmo de `docs/ao_vivo_frontend/web/app.js`.
 
 - `GET /api/acompanhamento?sala=<codigo>`: fica aberto e envia um JSON por linha: o estado completo da sala; `{"contador": n}` (respostas recebidas, só para o professor); `{"pulso": ms}` a cada 7 s; ou `{"saiu": true}` (sala encerrada ou aluno removido). Sem nada por 19 s, reconecte. Leia com `fetch`, porque `EventSource` não envia cabeçalhos. 403 e 404 encerram o acesso; 429 e 503 pedem nova tentativa.
-- `POST /api/responder` (aluno): `{"codigo", "indice", "letra"}`. Vale a primeira resposta.
-- `POST /api/jogar` (aluno que acertou): `{"codigo", "indice", "rev", "a", ...}`, com `rev` = `minhaVez.revisao`.
-- `POST /api/controle` (professor): `{"codigo", "acao", "indice", "fase"}`, com `indice` e `fase` do estado atual. Ações: `avancar`, `fechar`, `jogo`, `encerrarJogo`, `finalizar`, `remover` (com o `token` do participante listado em `participantes`, só na espera) e `descartar`. 409 indica que a sala já mudou.
-- `GET /api/relatorio?sala=<codigo>` (professor): CSV, a partir da primeira correção.
+- `POST /api/responder` (aluno): `{"codigo", "indice", "letra"}`. Na Expedição, envie também `"rota": "segura"` ou `"ousada"`. Vale a primeira resposta.
+- `POST /api/ajuda` (aluno, Rumo ao Milhão): `{"codigo", "indice"}`. Elimina duas alternativas erradas, uma vez por partida. Devolve `eliminadas`.
+- `POST /api/jogar` (aluno que acertou, jogos 0 a 10): `{"codigo", "indice", "rev", "a", ...}`, com `rev` = `minhaVez.revisao`.
+- `POST /api/controle` (professor): `{"codigo", "acao", "indice", "fase"}`, com `indice` e `fase` do estado atual. Ações: `avancar` (no Milhão, pode levar `porPessoa`), `fechar`, `jogo`, `encerrarJogo`, `finalizar`, `remover` (com o `token` do participante listado em `participantes`, só na espera), `maisTempo` (bingo, depois que o tempo acaba), `sortear` (bingo, com `n` igual às bolas já sorteadas) e `descartar`. 409 indica que a sala já mudou.
+- `GET /api/relatorio?sala=<codigo>` (professor): CSV, a partir da primeira correção (no bingo, no fim do sorteio).
 - `GET /api/imagem/<id>`: imagens das questões.
 
-Fases: `espera` → `pergunta` → `correcao` → `jogo` (se houver) → próxima `pergunta` ou `final`. `gabarito` e `explicacao` vêm nulos até a correção. As imagens das questões são endereços prontos para `<img src>`.
+Fases dos jogos 0 a 10: `espera` → `pergunta` → `correcao` → `jogo` (se houver) → próxima `pergunta` ou `final`. Nas modalidades 11 a 15 não há fase `jogo`. O bingo vai de `pergunta` A a I, sem correção no meio; o tempo esgotado marca `tempoEsgotado` e mantém a questão. Depois da questão I vem `sorteio` e então `final`. As demais fecham em `correcao` a cada questão. `gabarito` e `explicacao` vêm nulos até a correção. No bingo, a cartela e o placar não revelam acertos antes do fim; o gabarito de cada bola sai em `correcaoBola`. As imagens das questões são endereços prontos para `<img src>`.
 
 A sala fecha após 4 horas. Se houver partida em andamento, o prazo é estendido em até 1 hora. Também fecha após 1 hora sem o professor. Reiniciar o backend não apaga as salas: os aparelhos reconectam e continuam de onde estavam.
 

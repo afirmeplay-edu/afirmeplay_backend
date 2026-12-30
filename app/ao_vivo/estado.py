@@ -24,6 +24,7 @@ from redis.exceptions import RedisError
 from redis.retry import Retry
 
 from app.ao_vivo import monitoramento, seguranca
+from app.ao_vivo.modalidades import abrir, nova_sala
 from app.ao_vivo.motor import LETRAS, Sala, nomes_de_exibicao, relogio
 from app.ao_vivo.rodadas import RegraErro, inteiro
 
@@ -37,7 +38,7 @@ LIMITES = {
     "prorrogacao": HORA, "conexoes": 6, "presenca": 30_000,
 }
 _IMAGEM = re.compile(r"data:(image/(?:png|jpeg|webp));base64,([A-Za-z0-9+/=]+)")
-_EM_ANDAMENTO = ("pergunta", "correcao", "jogo")
+_EM_ANDAMENTO = ("pergunta", "correcao", "jogo", "sorteio")
 
 
 class SalaErro(Exception):
@@ -325,8 +326,8 @@ class Registro:
         dados["jogadores"] = {i: json.loads(pessoas[i.encode()]) for i in dados["jogadores"]}
         dados["destaques"] = dados["destaques"] + [d.decode() for d in destaques]
         dados["fechado"] = campos[b"fechado"] == b"1"
-        self.sala = Sala(dados, self.fixo["questoes"], agora)
-        if self.sala.fase == "pergunta":
+        self.sala = abrir(dados, self.fixo["questoes"], agora)
+        if self.sala.fase == "pergunta" and dados.get("jogo", -1) < 11:
             for jogador, valor in respostas.items():
                 letra, ms = valor.decode().split(":")
                 self.sala.registrar(jogador.decode(), self.sala.indice, LETRAS[int(letra)], int(ms))
@@ -487,7 +488,20 @@ _RECUSAS = {
 }
 
 
-def responder(codigo: str, sala_id: str, jogador: str, indice: Any, letra: Any) -> int:
+def _jogo(codigo: str) -> int:
+    bruto = _medir(cliente().hget, chave(codigo), "dados")
+    if not bruto:
+        raise fechada()
+    return json.loads(bruto).get("jogo", -1)
+
+
+def responder(codigo: str, sala_id: str, jogador: str, indice: Any, letra: Any, rota: Any = None) -> int:
+    # As modalidades novas gravam a resposta no estado da sala: turno, ajuda, rota e o tempo do bingo.
+    if _jogo(codigo) >= 11:
+        def aplicar(sala):
+            sala.responder(jogador, indice, letra, rota)
+            return sala.dados["respondidas"]
+        return comandar(codigo, sala_id, aplicar)[1]
     posicao = LETRAS.index(letra) if isinstance(letra, str) and len(letra) == 1 and letra in LETRAS else -1
     alvo = str(int(indice)) if inteiro(indice) else "x"
     chaves = [chave(codigo), chave(codigo, "respostas"), chave(codigo, "jogadores"), CANAL]
@@ -504,8 +518,18 @@ def responder(codigo: str, sala_id: str, jogador: str, indice: Any, letra: Any) 
     return int(r[1])
 
 
+def ajuda(codigo: str, sala_id: str, jogador: str, indice: Any) -> List[str]:
+    def aplicar(sala):
+        if not hasattr(sala, "ajuda"):
+            raise RegraErro("A ajuda pertence ao Rumo ao Milhão.")
+        return sala.ajuda(jogador, indice)
+    return comandar(codigo, sala_id, aplicar)[1]
+
+
 def jogar(codigo: str, sala_id: str, jogador: str, corpo: Dict[str, Any]) -> None:
     """Cada aluno grava só a própria jogada, sem disputar o estado inteiro da sala."""
+    if _jogo(codigo) >= 11:
+        raise RegraErro("Esta modalidade não tem uma jogada separada.")
     for tentativa in range(40):
         p = cliente().pipeline()
         p.hmget(chave(codigo), "id", "dados", "fechado")
@@ -574,14 +598,15 @@ def _separar_imagens(questoes: List[Dict[str, Any]], base: str):
 
 def criar(cidade: str, professor: str, base: str, alunos: List[Dict[str, Any]], questoes: List[Dict[str, Any]],
           titulo: Any = "", segundos: Any = 30, jogo: Any = -1, duracao_jogo: Any = 25, valor_estrela: Any = 10,
-          escola: str = "", turma: str = "") -> Dict[str, Any]:
+          escola: str = "", turma: str = "", por_pessoa: Any = None) -> Dict[str, Any]:
     if not alunos or not isinstance(questoes, list):
         raise SalaErro("Dados inválidos.")
     if not all(isinstance(q, dict) for q in questoes):
         raise SalaErro("Confira as alternativas e o gabarito das questões.")
     prontas, imagens = _separar_imagens(questoes, base)
-    sala = Sala.nova("000000", prontas, segundos, str(titulo or "").strip()[:72], jogo, duracao_jogo,
-                     valor_estrela, agora)
+    sala = nova_sala("000000", prontas, segundos, str(titulo or "").strip()[:72], jogo, duracao_jogo,
+                     valor_estrela, agora, por_pessoa)
+    prontas = sala.questoes
     tamanho = sum(len(v) for v in imagens.values())
     sala_id = seguranca.novo_id()
     fixo = zlib.compress(_json({

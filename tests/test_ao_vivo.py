@@ -14,6 +14,7 @@ import zipfile
 from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import patch
+from urllib.parse import urlsplit
 
 os.environ.setdefault("JWT_SECRET_KEY", "segredo-ficticio-de-teste-com-32-bytes")
 
@@ -45,6 +46,7 @@ from app.models.teacher import Teacher
 from app.models.teacherClass import TeacherClass
 from app.models.user import RoleEnum, User
 from app.permissions import decorators as permissoes
+from app.utils import tenant_middleware as tenant_mod
 from app.utils.tenant_middleware import tenant_middleware
 
 
@@ -302,30 +304,133 @@ def cliente(app):
         yield SimpleNamespace(http=app.test_client(), minio=minio)
 
 
-def pedir(cliente, usuario="prof", papel="professor", rota="pacotes", **corpo):
+def pedir(cliente, usuario="prof", papel="professor", rota="pacotes", tenant_id=CIDADE, cabecalhos=None,
+          base_url=None, **corpo):
     token = pyjwt.encode(
-        {"sub": usuario, "role": papel, "tenant_id": CIDADE, "type": "access", "jti": "x", "fresh": False, "iat": 0,
+        {"sub": usuario, "role": papel, "tenant_id": tenant_id, "type": "access", "jti": "x", "fresh": False, "iat": 0,
          "exp": 4102444800},
         permissoes.SECRET_KEY, algorithm="HS256",
     )
+    extra = {"base_url": base_url} if base_url else {}
     return cliente.http.post(
         f"/ao-vivo/{rota}", json={"class_id": TURMA, "question_ids": [Q1, Q2], **corpo},
-        headers={"Authorization": f"Bearer {token}"},
+        headers={"Authorization": f"Bearer {token}", **(cabecalhos or {})}, **extra,
     )
 
 
-def baixar_dados(cliente, **corpo):
-    r = pedir(cliente, somente_dados=True, **corpo)
+def baixar_dados(cliente, cabecalhos=None, base_url=None, **corpo):
+    r = pedir(cliente, somente_dados=True, cabecalhos=cabecalhos, base_url=base_url, **corpo)
     assert r.status_code == 200, r.get_json()
     return json.loads(r.data)
 
 
-def test_endereco_de_envio_exige_https(cliente, monkeypatch):
-    monkeypatch.setenv("AO_VIVO_API_URL", "https://api.exemplo.test/")
-    assert baixar_dados(cliente)["envio"]["url"] == "https://api.exemplo.test/ao-vivo/resultados"
-    monkeypatch.setenv("AO_VIVO_API_URL", "http://api.exemplo.test")
-    assert pedir(cliente, somente_dados=True).status_code == 503
-    assert AoVivoPacote.query.count() == 1  # o recusado não foi gravado
+def recusar_endereco(cliente, **pedido):
+    r = pedir(cliente, somente_dados=True, **pedido)
+    assert r.status_code == 503
+    assert r.get_json()["erro"] == "O envio de resultados não está configurado. Avise o suporte."
+    assert AoVivoPacote.query.count() == 0
+
+
+def test_desenvolvimento_local_mantem_http_direto(cliente, monkeypatch):
+    monkeypatch.setenv("PUBLIC_API_BASE_URL", "https://api.exemplo.test/")
+    pacote = baixar_dados(cliente)
+    assert pacote["envio"]["url"] == "http://localhost/ao-vivo/resultados"
+    assert set(pacote["envio"]) == {"url", "token"}
+    assert baixar_dados(cliente, base_url="http://localhost:5002")["envio"]["url"] == (
+        "http://localhost:5002/ao-vivo/resultados"
+    )
+    assert baixar_dados(cliente, cabecalhos={"Host": "cidade-teste.localhost"})["envio"]["url"] == (
+        "http://cidade-teste.localhost/ao-vivo/resultados"
+    )
+
+
+def test_municipio_com_subdominio_em_producao(cliente, monkeypatch):
+    monkeypatch.setattr(tenant_mod, "APP_ENV", "production")
+    monkeypatch.setenv("PUBLIC_API_BASE_URL", "https://api.exemplo.test/")
+    pacote = baixar_dados(cliente, cabecalhos={"Host": "cidade-teste.afirmeplay.com.br"})
+    assert pacote["envio"]["url"] == "https://cidade-teste.afirmeplay.com.br/api/ao-vivo/resultados"
+    assert set(pacote["envio"]) == {"url", "token"}
+
+
+def test_municipios_diferentes_usam_o_proprio_host(cliente, monkeypatch):
+    monkeypatch.setattr(tenant_mod, "APP_ENV", "homolog")
+    escola, turma, aluno = ident(4), ident(13), ident(24)
+    db.session.add_all([
+        User(id="prof-outra", name="Professor Outra", email="prof-outra@exemplo.test",
+             role=RoleEnum.PROFESSOR, city_id=OUTRA_CIDADE),
+        School(id=escola, name="Escola Outra", city_id=OUTRA_CIDADE),
+    ])
+    db.session.flush()
+    db.session.add_all([
+        Teacher(id="t3", name="Professor Outra", user_id="prof-outra"),
+        Class(id=uuid.UUID(turma), name="5º D", school_id=escola, grade_id=uuid.UUID(int=41)),
+    ])
+    db.session.flush()
+    db.session.add_all([
+        TeacherClass(teacher_id="t3", class_id=uuid.UUID(turma)),
+        Student(id=aluno, name="Caio Teste", registration="024", class_id=uuid.UUID(turma),
+                school_id=escola, is_active=True),
+    ])
+    db.session.commit()
+
+    primeiro = baixar_dados(cliente, cabecalhos={"Host": "cidade-teste.afirmeplay.com"})
+    segundo = pedir(
+        cliente, usuario="prof-outra", tenant_id=OUTRA_CIDADE, somente_dados=True, class_id=turma,
+        cabecalhos={"Host": "outra.afirmeplay.com"},
+    )
+    assert segundo.status_code == 200, segundo.get_json()
+    assert primeiro["envio"]["url"] == "https://cidade-teste.afirmeplay.com/api/ao-vivo/resultados"
+    assert json.loads(segundo.data)["envio"]["url"] == "https://outra.afirmeplay.com/api/ao-vivo/resultados"
+
+
+def test_host_invalido_nao_grava_pacote(cliente, monkeypatch):
+    monkeypatch.setattr(tenant_mod, "APP_ENV", "homolog")
+    recusar_endereco(cliente, cabecalhos={"Host": "evil.example"})
+    recusar_endereco(cliente, cabecalhos={"Host": "afirmeplay.com"})
+    monkeypatch.setattr(tenant_mod, "APP_ENV", "production")
+    recusar_endereco(cliente, cabecalhos={"Host": "localhost"})
+    recusar_endereco(cliente, cabecalhos={"Host": "cidade-teste.afirmeplay.com"})
+
+
+def test_host_manipulado_e_cabecalhos_encaminhados(cliente, monkeypatch):
+    monkeypatch.setattr(tenant_mod, "APP_ENV", "homolog")
+    recusar_endereco(cliente, cabecalhos={"Host": "outra.afirmeplay.com"})
+    recusar_endereco(cliente, cabecalhos={
+        "Host": "localhost",
+        "X-Forwarded-Host": "cidade-teste.afirmeplay.com",
+        "X-Forwarded-Proto": "https",
+    })
+    pacote = baixar_dados(cliente, cabecalhos={
+        "Host": "cidade-teste.afirmeplay.com",
+        "X-Forwarded-Host": "evil.example",
+        "X-Forwarded-Proto": "http",
+    })
+    assert pacote["envio"]["url"] == "https://cidade-teste.afirmeplay.com/api/ao-vivo/resultados"
+
+
+def test_http_publico_nao_entra_no_pacote(cliente, monkeypatch):
+    monkeypatch.setattr(tenant_mod, "APP_ENV", "homolog")
+    pacote = baixar_dados(cliente, cabecalhos={"Host": "cidade-teste.afirmeplay.com"},
+                          base_url="http://cidade-teste.afirmeplay.com")
+    url = urlsplit(pacote["envio"]["url"])
+    assert url.scheme == "https"
+    assert url.path == "/api/ao-vivo/resultados"
+    assert "http://" not in pacote["envio"]["url"]
+
+
+def test_envio_posterior_usa_url_gerada(cliente, monkeypatch):
+    monkeypatch.setattr(tenant_mod, "APP_ENV", "homolog")
+    pacote = baixar_dados(cliente, cabecalhos={"Host": "cidade-teste.afirmeplay.com"})
+    url = urlsplit(pacote["envio"]["url"])
+    assert (url.scheme, url.netloc, url.path) == (
+        "https", "cidade-teste.afirmeplay.com", "/api/ao-vivo/resultados",
+    )
+    # O Nginx público remove o prefixo /api antes de chegar ao Flask.
+    r = cliente.http.post(
+        url.path[len("/api"):], json=resultado(pacote),
+        headers={"X-Ao-Vivo-Token": pacote["envio"]["token"]},
+    )
+    assert (r.status_code, r.get_json()["status"]) == (201, "recebida")
 
 
 def test_zip_traz_programa_e_turma(cliente):

@@ -168,7 +168,7 @@ docker system prune -a
 
 ## 📝 Notas
 
-- A API usa Gunicorn com 4 workers por padrão
+- A API usa Gunicorn com 4 workers gthread de 320 threads por padrão (`gunicorn.conf.py`)
 - O Celery Worker usa 4 processos de concorrência
 - Todos os serviços estão na mesma rede Docker (`local`)
 - O MinIO init executa apenas uma vez (restart: "no")

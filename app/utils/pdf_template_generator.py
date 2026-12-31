@@ -23,6 +23,7 @@ from reportlab.pdfgen import canvas
 import matplotlib
 matplotlib.use('Agg')  # Backend não-interativo
 import matplotlib.pyplot as plt
+from app.utils.matplotlib_lock import matplotlib_serializado
 import matplotlib.patches as mpatches
 from matplotlib import font_manager as fm
 
@@ -33,6 +34,7 @@ def _header(canvas: canvas.Canvas, doc, logo_esq=None, logo_dir=None):
     pass
 
 
+@matplotlib_serializado
 def _gerar_grafico_classificacao(niveis_aprendizagem: Dict, scope_type: str, disciplina: str = None) -> BytesIO:
     """
     Gera gráfico de rosca (donut chart) para classificação de desempenho
@@ -153,6 +155,7 @@ def _gerar_grafico_classificacao(niveis_aprendizagem: Dict, scope_type: str, dis
         return buffer
 
 
+@matplotlib_serializado
 def _gerar_grafico_proficiencia(proficiencia: Dict, scope_type: str) -> BytesIO:
     """
     Gera gráfico de barras verticais para proficiência (similar à imagem fornecida)
@@ -266,6 +269,7 @@ def _gerar_grafico_proficiencia(proficiencia: Dict, scope_type: str) -> BytesIO:
         return buffer
 
 
+@matplotlib_serializado
 def _gerar_grafico_notas(nota_geral: Dict, scope_type: str, disciplinas_prof: List[str]) -> BytesIO:
     """
     Gera gráfico de barras verticais para notas (similar à imagem fornecida)

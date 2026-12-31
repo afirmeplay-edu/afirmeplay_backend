@@ -6,6 +6,7 @@ Construção de gráficos usando Matplotlib e exportação como imagens PNG
 import matplotlib
 matplotlib.use('Agg')  # Backend sem interface gráfica
 import matplotlib.pyplot as plt
+from app.utils.matplotlib_lock import matplotlib_serializado
 import matplotlib.patches as mpatches
 from typing import List, Optional
 import logging
@@ -23,6 +24,7 @@ class MatplotlibChartBuilder:
     """Classe para construção de gráficos usando Matplotlib"""
     
     @staticmethod
+    @matplotlib_serializado
     def create_composed_chart_image(
         labels: List[str],
         values: List[float],
@@ -171,6 +173,7 @@ class MatplotlibChartBuilder:
             return None
     
     @staticmethod
+    @matplotlib_serializado
     def create_bar_chart_image(
         labels: List[str],
         values: List[float],

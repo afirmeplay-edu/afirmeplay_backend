@@ -143,8 +143,8 @@ services:
       AO_VIVO_ALERTA_JANELA_S: ${AO_VIVO_ALERTA_JANELA_S:-60}
       AO_VIVO_ALERTA_INTERVALO_S: ${AO_VIVO_ALERTA_INTERVALO_S:-600}
 
-    ports:
-      - "5000:5000"
+    expose:
+      - "5000"
     networks:
       - afirmeplay_network_prod
     depends_on:

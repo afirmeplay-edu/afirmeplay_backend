@@ -365,6 +365,16 @@ def _attrs_have_text_align(attrs: str) -> bool:
     return bool(_TEXT_ALIGN_RE.search(attrs or ""))
 
 
+_CLASS_ATTR_RE = re.compile(r"""\bclass\s*=\s*(['"])(.*?)\1""", flags=re.IGNORECASE)
+
+
+def _attrs_have_verso_class(attrs: str) -> bool:
+    match = _CLASS_ATTR_RE.search(attrs or "")
+    if not match:
+        return False
+    return "verso" in match.group(2).split()
+
+
 def _support_source_html(raw: str) -> str:
     """Apoio: HTML já gravado permanece; texto puro é escapado e ganha <br> só no PDF."""
     text = str(raw or "")
@@ -393,23 +403,34 @@ def prepare_statement_for_pdf(html: str, *, statement: bool = True) -> Dict[str,
         inner = _LEADING_EMOJI_RE.sub("", inner, count=1) if started else inner
         inner = _strip_megaphone_emoji(inner)
         fixed_align = _attrs_have_text_align(attrs)
+        # text-align gravado manda. Sem ele, class="verso" vira VERSO sem reclassificar.
+        forced_verso = (not fixed_align) and _attrs_have_verso_class(attrs)
         is_last_statement = statement and len(paragraphs) == paragraph_total - 1
         # No apoio, o "?" final continua valendo como antes.
         question_mark_counts = (not statement) or is_last_statement
-        kind = "ALINHADO" if fixed_align else _classify_paragraph(
-            inner,
-            started,
-            question_mark_counts=question_mark_counts,
-            last_statement_paragraph=is_last_statement and not fixed_align,
-        )
+        if fixed_align:
+            kind = "ALINHADO"
+        elif forced_verso:
+            kind = "VERSO"
+        else:
+            kind = _classify_paragraph(
+                inner,
+                started,
+                question_mark_counts=question_mark_counts,
+                last_statement_paragraph=is_last_statement,
+            )
         visible_joined = _visible_text(inner)
-        is_command = _is_command_paragraph(
-            visible_joined,
-            started,
-            question_mark_counts=question_mark_counts,
-        )
-        if is_last_statement and not fixed_align and kind == "COMANDO":
-            is_command = True
+        if forced_verso:
+            # Versos marcados pelo professor são texto de leitura, não comando.
+            is_command = False
+        else:
+            is_command = _is_command_paragraph(
+                visible_joined,
+                started,
+                question_mark_counts=question_mark_counts,
+            )
+            if is_last_statement and not fixed_align and kind == "COMANDO":
+                is_command = True
         if not fixed_align and kind in ("DESTAQUE", "VERSO"):
             lines = [_strip_edge_fill(line) for line in _BR_RE.split(inner)]
             inner = "<br>".join(lines)

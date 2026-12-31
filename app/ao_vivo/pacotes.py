@@ -15,6 +15,7 @@ from datetime import datetime, timedelta
 from typing import Any, BinaryIO, Dict, Iterable, List, Optional, Tuple
 from urllib.parse import urlsplit
 
+from flask import has_request_context, request
 from minio.error import S3Error
 from sqlalchemy import and_, or_
 from sqlalchemy.orm import joinedload
@@ -36,6 +37,7 @@ from app.services.skills_map_service import (
 )
 from app.services.storage.minio_service import MinIOService
 from app.utils.question_helpers import play_questions_only
+from app.utils import tenant_middleware
 from app.utils.uuid_helpers import ensure_uuid
 
 logger = logging.getLogger(__name__)
@@ -286,17 +288,44 @@ def endereco_da_api(api_url: str) -> str:
     return publica
 
 
-def _endereco_de_envio(api_url: str) -> str:
-    """O programa só envia dados de alunos por HTTPS. Melhor avisar aqui do que depois do jogo."""
-    base = endereco_da_api(api_url)
-    if urlsplit(base).scheme != "https" and not endereco_local(base):
-        logger.error("Ao Vivo: defina PUBLIC_API_BASE_URL com o endereço https público da API.")
-        raise AoVivoErro("O envio de resultados não está configurado. Avise o suporte.", 503)
-    return f"{base}/ao-vivo/resultados"
+def _recusar_endereco() -> None:
+    logger.error("Ao Vivo: o Host da requisição não serve para o envio dos resultados.")
+    raise AoVivoErro("O envio de resultados não está configurado. Avise o suporte.", 503)
+
+
+def _host_do_pedido() -> Tuple[str, str]:
+    """Host visto pelo Flask. Cabeçalhos encaminhados pelo cliente não entram nesta escolha."""
+    bruto = (request.host or "").strip().lower()
+    if not bruto or any(c in bruto for c in "/\\@ \t\r\n"):
+        _recusar_endereco()
+    nome, separador, porta = bruto.partition(":")
+    if not nome or (separador and (not porta.isdigit() or not 1 <= int(porta) <= 65535)):
+        _recusar_endereco()
+    return nome, bruto
+
+
+def _endereco_de_envio() -> str:
+    """Monta o endereço público do pacote a partir do Host já usado para reconhecer o município."""
+    if not has_request_context():
+        _recusar_endereco()
+    nome, host = _host_do_pedido()
+    local = nome in ("localhost", "127.0.0.1") or nome.endswith(".localhost")
+    if local:
+        if tenant_middleware.APP_ENV in ("homolog", "production"):
+            _recusar_endereco()
+        return f"http://{host}/ao-vivo/resultados"
+
+    contexto = tenant_middleware.get_current_tenant_context()
+    slug = tenant_middleware.extract_subdomain(nome)
+    slug_cidade = str(getattr(contexto, "city_slug", "") or "").strip().lower()
+    if not slug or not slug_cidade or slug != slug_cidade:
+        _recusar_endereco()
+    # O Nginx público encaminha somente /api. O programa do professor chama esse endereço de fora.
+    return f"https://{nome}/api/ao-vivo/resultados"
 
 
 def gerar_download(
-    user: Dict[str, Any], city_id: str, dados: Any, api_url: str
+    user: Dict[str, Any], city_id: str, dados: Any
 ) -> Tuple[BinaryIO, int, str]:
     """Grava o pacote e devolve (arquivo, tamanho, nome). Só grava se o arquivo ficou pronto."""
     pacote, recusadas, _ = montar_pacote(user, city_id, dados)
@@ -306,7 +335,7 @@ def gerar_download(
     # Serve só para enviar resultados deste pacote; o banco guarda apenas o hash.
     segredo = secrets.token_urlsafe(32)
     pacote["envio"] = {
-        "url": _endereco_de_envio(api_url),
+        "url": _endereco_de_envio(),
         "token": f"{city_id}.{pacote['pacote_id']}.{segredo}",
     }
     conteudo = _bytes_do_pacote(pacote)

@@ -108,7 +108,7 @@ def baixar_pacote():
     """ZIP com o programa e a turma ou, com somente_dados, apenas o arquivo da turma."""
     city_id = str(get_current_tenant_context().city_id)
     arquivo, tamanho, nome = pacotes.gerar_download(
-        get_current_user_from_token(), city_id, request.get_json(silent=True), request.url_root
+        get_current_user_from_token(), city_id, request.get_json(silent=True)
     )
     tipo = "application/zip" if nome.endswith(".zip") else "application/octet-stream"
     resposta = send_file(arquivo, mimetype=tipo, as_attachment=True, download_name=nome)

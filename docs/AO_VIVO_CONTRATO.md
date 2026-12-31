@@ -134,7 +134,7 @@ Testes: `python -m pytest tests/test_ao_vivo_motor.py tests/test_ao_vivo_salas.p
 
 1. Rodar a migração `20261228_ao_vivo` (só cria tabelas).
 2. Enviar o programa ao MinIO: bucket `ao-vivo` (privado), objeto `programa/AfirmePlay-AoVivo.zip`, com um único `.exe` e nenhum `.afirme`.
-3. Conferir se `PUBLIC_API_BASE_URL` tem o endereço público da API, em `https`. Sem isso, `pacotes` responde 503: o programa não envia dados de alunos por endereço inseguro. A sala online usa o mesmo endereço.
+3. O download do pacote monta `envio.url` com o Host do município: em homologação e produção, `https://<município>/api/ao-vivo/resultados`; no desenvolvimento local, `http://<host local>/ao-vivo/resultados`. Host que não seja o do município autenticado, ou Host local em homologação e produção, faz `pacotes` responder 503. A sala online continua usando `PUBLIC_API_BASE_URL`.
 
 As seções 4 e 5 não dependem desses passos: usam só o banco, o MinIO e o Redis (`REDIS_URL`) já configurados.
 

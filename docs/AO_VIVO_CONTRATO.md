@@ -64,10 +64,14 @@ A resposta contém o gabarito: não mostre nem guarde em tela de aluno.
 
 A partida fica no Redis por 4 horas. O gabarito só sai depois da resposta.
 
-- `GET /ao-vivo/individual`: `ano`, `maximo` e `disciplinas[{nome, questoes}]`. O total é aproximado: questão que o jogo não consegue mostrar é pulada no sorteio.
-- `POST /ao-vivo/individual` com `{"disciplina": "Matemática", "quantidade": 10}`: responde 201 com `partida_id`, `ano`, `disciplina`, `total` e `expira_em_segundos`. Sem `disciplina`, mistura as duas. `quantidade` vai de 1 a 40 (padrão 10). `total` pode ser menor que o pedido.
-- `GET /ao-vivo/individual/<partida_id>/questoes/<numero>`: a questão, a partir de 1, sem gabarito, explicação ou ID.
-- `POST /ao-vivo/individual/<partida_id>/respostas` com `{"numero": 1, "resposta": "B"}`: devolve `numero`, `resposta`, `correta`, `gabarito` e `explicacao`. Se o tempo acabar, envie `"resposta": null`. Vale a primeira resposta: repetir devolve a mesma correção.
+- `GET /ao-vivo/individual`: `ano`, `maximo`, `bingo` e `disciplinas[{nome, questoes}]`. `bingo` conta as questões com quatro alternativas. O total é aproximado: questão que o jogo não consegue mostrar é pulada no sorteio.
+- `POST /ao-vivo/individual` com `{"disciplina": "Matemática", "quantidade": 10}`: responde 201 com `partida_id`, `ano`, `disciplina`, `total` e `expira_em_segundos`. Sem `disciplina`, mistura as duas. `quantidade` vai de 1 a 40 (padrão 10). `total` pode ser menor que o pedido. Com `"jogo": 11` a `15`, a partida é Bingo, Quiz Relâmpago, Duelo, Rumo ao Milhão ou Expedição: o bingo usa 9 questões de quatro alternativas; `segundos` vai de 5 a 300. A resposta traz também `jogo` e `estado`, a visão do aluno sem gabarito.
+- `GET /ao-vivo/individual/<partida_id>`: estado atual da partida das modalidades 11 a 15. Se o tempo acabou, o bingo marca `tempoEsgotado` e as outras fecham a questão.
+- `GET /ao-vivo/individual/<partida_id>/questoes/<numero>`: a questão, a partir de 1, sem gabarito, explicação ou ID. Vale para os jogos originais.
+- `POST /ao-vivo/individual/<partida_id>/respostas` com `{"numero": 1, "resposta": "B"}`: devolve `numero`, `resposta`, `correta`, `gabarito` e `explicacao`. Se o tempo acabar, envie `"resposta": null`. Vale a primeira resposta: repetir devolve a mesma correção. Nas modalidades 11 a 15 o corpo é `{"indice", "letra"}` e, na Expedição, `"rota": "segura"` ou `"ousada"`. A resposta é o estado atualizado; fora o bingo, a correção já vem nele.
+- `POST /ao-vivo/individual/<partida_id>/ajuda` com `{"indice"}`: no Rumo ao Milhão, elimina duas alternativas erradas e devolve o estado.
+- `POST /ao-vivo/individual/<partida_id>/avancar` com `{"indice", "fase"}`: passa à próxima questão, ao sorteio do bingo ou ao resultado. 409 se a tela estiver atrasada.
+- `POST /ao-vivo/individual/<partida_id>/sortear` com `{"n"}`: revela a próxima bola do bingo. `n` é o total já sorteado.
 
 O sorteio usa questões globais e do município, do ano do aluno, que não estejam em nenhuma avaliação do município. Uma questão já vista no jogo ainda pode ser posta em prova depois.
 

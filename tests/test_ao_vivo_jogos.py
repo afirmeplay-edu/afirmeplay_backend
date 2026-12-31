@@ -132,7 +132,7 @@ def test_sorteio_respeita_escopo_e_deixa_provas_de_fora(jogo):
     partida = comecar(jogo, quantidade=5)
     assert sorteadas(jogo, partida) == [Q2] and partida["total"] == 1 and partida["ano"] == 5
     assert chamar(jogo, "GET", "individual").get_json() == {
-        "ano": 5, "maximo": 40,
+        "ano": 5, "maximo": 40, "bingo": 0,
         "disciplinas": [{"nome": "Língua Portuguesa", "questoes": 0}, {"nome": "Matemática", "questoes": 1}],
     }
     assert chamar(jogo, "POST", "individual", {"disciplina": "Língua Portuguesa"}).status_code == 422
@@ -231,6 +231,68 @@ def test_aluno_sem_cadastro_ativo_ou_sem_turma(jogo):
     db.session.get(Student, ANA).is_active = False
     db.session.commit()
     assert chamar(jogo, "GET", "individual").status_code == 404
+
+
+def _quatro(jogo, n=9):
+    serie = db.session.get(Question, Q1).grade_level
+    ids = [ident(100 + i) for i in range(n)]
+    db.session.add_all([
+        Question(
+            id=i, text=f"Bingo {k}?", subject_id="mat", grade_level=serie, question_type="multipleChoice",
+            correct_answer="B",
+            alternatives=[{"text": "a"}, {"text": "b"}, {"text": "c"}, {"text": "d"}],
+        )
+        for k, i in enumerate(ids)
+    ])
+    db.session.commit()
+    return ids
+
+
+def test_modalidade_individual_esconde_gabarito_e_corrige(jogo):
+    _quatro(jogo, 2)
+    inicio = chamar(jogo, "POST", "individual", {"jogo": 12, "quantidade": 1, "segundos": 30})
+    assert inicio.status_code == 201, inicio.get_json()
+    corpo = inicio.get_json()
+    estado = corpo["estado"]
+    partida = corpo["partida_id"]
+    assert estado["jogo"] == 12 and estado["fase"] == "pergunta" and estado["gabarito"] is None
+    assert "explicacao" not in (estado.get("questao") or {}) or estado["questao"].get("explicacao") in (None, "")
+    assert estado["questao"]["alternativas"] == ["a", "b", "c", "d"]
+    bruto = jogo.redis.dados[f"ao_vivo:individual:{partida}"]
+    assert '"gabarito"' in bruto
+    resposta = chamar(jogo, "POST", f"individual/{partida}/respostas", {"indice": 0, "letra": "B"})
+    assert resposta.status_code == 200, resposta.get_json()
+    corrigida = resposta.get_json()
+    assert corrigida["fase"] == "correcao" and corrigida["gabarito"] == "B" and corrigida["eu"]["acertos"] == 1
+    fim = chamar(jogo, "POST", f"individual/{partida}/avancar", {"indice": 0, "fase": "correcao"})
+    assert fim.status_code == 200 and fim.get_json()["fase"] == "final"
+
+
+def test_bingo_individual_exige_nove_e_sorteia_no_fim(jogo):
+    assert chamar(jogo, "POST", "individual", {"jogo": 11}).status_code == 422
+    _quatro(jogo, 9)
+    assert chamar(jogo, "GET", "individual").get_json()["bingo"] == 9
+    inicio = chamar(jogo, "POST", "individual", {"jogo": 11, "segundos": 30}).get_json()
+    partida, estado = inicio["partida_id"], inicio["estado"]
+    assert estado["total"] == 9 and estado["gabarito"] is None
+    for i in range(9):
+        r = chamar(jogo, "POST", f"individual/{partida}/respostas", {"indice": i, "letra": "B"})
+        assert r.status_code == 200 and r.get_json()["fase"] == "pergunta" and r.get_json()["gabarito"] is None
+        avanco = chamar(jogo, "POST", f"individual/{partida}/avancar", {"indice": i, "fase": "pergunta"})
+        assert avanco.status_code == 200, avanco.get_json()
+    assert avanco.get_json()["fase"] == "sorteio"
+    for n in range(9):
+        bola = chamar(jogo, "POST", f"individual/{partida}/sortear", {"n": n})
+        assert bola.status_code == 200, bola.get_json()
+    assert bola.get_json()["fase"] == "final" and len(bola.get_json()["sorteados"]) == 9
+
+
+def test_modalidade_individual_recusa_jogo_e_outra_pessoa(jogo):
+    assert chamar(jogo, "POST", "individual", {"jogo": 10}).status_code == 400
+    _quatro(jogo, 1)
+    partida = chamar(jogo, "POST", "individual", {"jogo": 15, "quantidade": 1, "segundos": 20}).get_json()["partida_id"]
+    assert chamar(jogo, "GET", f"individual/{partida}", None, "prof", "professor").status_code == 403
+    assert chamar(jogo, "POST", f"individual/{partida}/respostas", {"indice": 0, "letra": "A", "rota": "ousada"}).status_code == 200
 
 
 def test_redis_fora_do_ar(jogo):

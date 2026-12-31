@@ -190,6 +190,15 @@ def iniciar_individual():
     return _sem_cache(individual.iniciar(get_current_user_from_token(), city_id, request.get_json(silent=True)), 201)
 
 
+@bp.route("/individual/<string:partida_id>", methods=["GET"])
+@jwt_required()
+@requires_city_context
+@role_required("aluno")
+@require_feature("games")
+def estado_do_individual(partida_id):
+    return _sem_cache(individual.ver_modalidade(get_current_user_from_token(), partida_id))
+
+
 @bp.route("/individual/<string:partida_id>/questoes/<int:numero>", methods=["GET"])
 @jwt_required()
 @requires_city_context
@@ -206,6 +215,33 @@ def questao_do_individual(partida_id, numero):
 @require_feature("games")
 def responder_individual(partida_id):
     return _sem_cache(individual.responder(get_current_user_from_token(), partida_id, request.get_json(silent=True)))
+
+
+@bp.route("/individual/<string:partida_id>/ajuda", methods=["POST"])
+@jwt_required()
+@requires_city_context
+@role_required("aluno")
+@require_feature("games")
+def ajuda_do_individual(partida_id):
+    return _sem_cache(individual.ajuda_modalidade(get_current_user_from_token(), partida_id, request.get_json(silent=True)))
+
+
+@bp.route("/individual/<string:partida_id>/avancar", methods=["POST"])
+@jwt_required()
+@requires_city_context
+@role_required("aluno")
+@require_feature("games")
+def avancar_individual(partida_id):
+    return _sem_cache(individual.avancar_modalidade(get_current_user_from_token(), partida_id, request.get_json(silent=True)))
+
+
+@bp.route("/individual/<string:partida_id>/sortear", methods=["POST"])
+@jwt_required()
+@requires_city_context
+@role_required("aluno")
+@require_feature("games")
+def sortear_individual(partida_id):
+    return _sem_cache(individual.sortear_modalidade(get_current_user_from_token(), partida_id, request.get_json(silent=True)))
 
 
 @bp.route("/resultados", methods=["POST"])

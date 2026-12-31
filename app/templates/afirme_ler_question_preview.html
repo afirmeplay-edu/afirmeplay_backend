@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+	<head>
+		<meta charset="UTF-8" />
+		<title>Pré-visualização da questão</title>
+		<style>
+{% include "partials/afirme_ler_written_test_css.html" %}
+			html, body {
+				background: #fff;
+			}
+			.preview-sheet {
+				width: 17cm;
+				margin: 0;
+				background: #fff;
+			}
+		</style>
+	</head>
+	<body>
+		<div class="preview-sheet questions-section">
+			{% include "partials/afirme_ler_written_question.html" %}
+		</div>
+	</body>
+</html>

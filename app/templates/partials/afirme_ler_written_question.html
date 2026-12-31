@@ -1,0 +1,44 @@
+			<div class="question{% if question.writing_lines %} writing-question{% endif %}">
+				<div class="question-header">
+					<span class="question-number">Questão {{ question.number }}</span>
+					{% if question.title %}
+					<span class="skill-code">{{ question.title }}</span>
+					{% endif %}
+				</div>
+
+				<div class="statement">{{ question.statement }}</div>
+
+				{% if applicator_mode and question.dictated_word %}
+				<div class="applicator-stimulus">
+					<strong>Palavra a ditar</strong>
+					{{ question.dictated_word }}
+				</div>
+				{% endif %}
+
+				{% if question.support %}
+				<div class="support">{{ question.support }}</div>
+				{% endif %}
+
+				{% if question.alternatives %}
+				<div class="alternatives">
+					{% for alternative in question.alternatives %}
+					<div class="alternative">
+						<span class="alternative-letter">({{ alternative.letter }})</span>
+						<div class="alternative-content">{{ alternative.content }}</div>
+					</div>
+					{% endfor %}
+				</div>
+				{% endif %}
+
+				{% if question.writing_lines and question.type == 'dictation' %}
+				<div class="writing-hint">Escreva a palavra ditada na linha abaixo.</div>
+				<div class="writing-area dictation-lines"></div>
+				{% elif question.writing_lines %}
+				<div class="writing-hint">Escreva o bilhete nas linhas abaixo.</div>
+				<div class="writing-area">
+					{% for _ in range(question.writing_lines) %}
+					<div class="writing-line"></div>
+					{% endfor %}
+				</div>
+				{% endif %}
+			</div>

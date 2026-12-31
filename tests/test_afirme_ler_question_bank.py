@@ -652,3 +652,131 @@ def test_ler_detail_applies_scope(flask_app):
     assert QuestionBankService.get_question(PROFESSOR, private_q.id).id == private_q.id
     with pytest.raises(LookupError):
         QuestionBankService.get_question(OTHER_PROFESSOR, private_q.id)
+
+
+def _call_ler_view(view, user, json=None):
+    from flask import current_app
+    from app.afirme_ler.routes import questions_routes as module
+
+    raw = inspect.unwrap(getattr(module, view))
+    with current_app.test_request_context("/afirme-reading/questions/print-preview", method="POST", json=json):
+        with patch.object(module, "get_current_user_from_token", return_value=user):
+            return raw()
+
+
+def _role_guard(view):
+    # Cadeia: jwt -> feature -> role_required -> view.
+    role_view = view
+    for _ in range(2):
+        role_view = getattr(role_view, "__wrapped__", None)
+    if role_view is None:
+        raise AssertionError("role_required não encontrado na rota de prévia.")
+    return role_view
+
+
+def _preview_payload(**overrides):
+    encoded = base64.b64encode(b"\x89PNG").decode("ascii")
+    data = {
+        "mode": "student",
+        "type": "multipleChoice",
+        "title": "Rima no verso",
+        "text": "Leia os versos.",
+        "formattedText": (
+            "<p>O sapo<br>pulou<br>na lagoa</p>"
+            f'<p><img src="data:image/png;base64,{encoded}" /></p>'
+            "<p>📢 Qual palavra rima?</p>"
+        ),
+        "secondStatement": "Marque a resposta.",
+        "options": _options(correct_index=1),
+        "dictationMarks": {"title": True, "statement": True, "text": True, "support": True},
+    }
+    data.update(overrides)
+    return data
+
+
+def test_print_preview_draft_does_not_persist(flask_app):
+    before = Question.query.count()
+    student, status = _call_ler_view("preview_bank_question_print", PROFESSOR, _preview_payload())
+    assert status == 200
+    html = student.get_json()["html"]
+    assert "Questão 1" in html
+    assert "📢" not in html
+    assert "<svg" not in html
+    assert "data:image/png;base64," in html
+
+    applicator, status = _call_ler_view(
+        "preview_bank_question_print",
+        PROFESSOR,
+        _preview_payload(mode="applicator"),
+    )
+    assert status == 200
+    applicator_html = applicator.get_json()["html"]
+    assert "📢" not in applicator_html
+    assert "<svg" in applicator_html
+
+    dictation, status = _call_ler_view(
+        "preview_bank_question_print",
+        PROFESSOR,
+        {
+            "mode": "applicator",
+            "type": "dictation",
+            "text": "Escreva a palavra ditada.",
+            "formattedText": "<p>Escreva a palavra ditada.</p>",
+            "stimulus": "word",
+            "dictatedWord": "BOLA",
+            "dictationMarks": {"statement": True},
+        },
+    )
+    assert status == 200
+    dictation_html = dictation.get_json()["html"]
+    assert "BOLA" in dictation_html
+    assert "writing-area" in dictation_html
+
+    production, status = _call_ler_view(
+        "preview_bank_question_print",
+        PROFESSOR,
+        {
+            "mode": "student",
+            "type": "text_production",
+            "text": "Escreva um bilhete.",
+            "formattedText": "<p>Escreva um bilhete.</p>",
+        },
+    )
+    assert status == 200
+    assert "writing-line" in production.get_json()["html"]
+
+    invalid, status = _call_ler_view(
+        "preview_bank_question_print",
+        PROFESSOR,
+        {"mode": "aluno", "type": "multipleChoice", "text": "Oi"},
+    )
+    assert status == 400
+    assert "error" in invalid.get_json()
+
+    denied, status = _call_ler_view("preview_bank_question_print", APLICADOR, _preview_payload())
+    assert status == 403
+
+    db.session.rollback()
+    assert Question.query.count() == before
+
+
+def test_print_preview_role_guard_refuses_aplicador(flask_app):
+    from flask import current_app
+    from app.afirme_ler.routes import questions_routes as module
+
+    current = module.preview_bank_question_print
+    refused = None
+    with current_app.test_request_context("/afirme-reading/questions/print-preview", method="POST", json=_preview_payload()):
+        with patch("app.permissions.decorators.get_current_user_from_token", return_value=APLICADOR):
+            while current is not None:
+                try:
+                    response, status = current()
+                except Exception:
+                    current = getattr(current, "__wrapped__", None)
+                    continue
+                body = response.get_json() or {}
+                if status == 403 and body.get("erro"):
+                    refused = body
+                    break
+                current = getattr(current, "__wrapped__", None)
+    assert refused is not None

@@ -242,6 +242,36 @@ def import_bank_questions_docx():
         return _handle_service_error(error)
 
 
+@bp.route("/questions/print-preview", methods=["POST"])
+@jwt_required()
+@require_feature("afirme_reading")
+@role_required(*WRITE_ROLES)
+def preview_bank_question_print():
+    """Prévia da folha impressa de um rascunho. Não grava a questão."""
+    user = get_current_user_from_token()
+    if not user:
+        return _error_response("Usuário não encontrado.", 401)
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or not data:
+        return _error_response("Corpo da requisição inválido.", 400)
+    try:
+        from app.afirme_ler.services.written_test_pdf_service import build_question_print_preview_html
+
+        html = build_question_print_preview_html(data, user)
+        db.session.rollback()
+        return jsonify({"html": html}), 200
+    except ValueError as error:
+        db.session.rollback()
+        return _error_response(str(error), 400)
+    except PermissionError as error:
+        db.session.rollback()
+        return _error_response(str(error), 403)
+    except Exception:
+        db.session.rollback()
+        logging.error("Erro Afirme Ler (questions/print-preview).")
+        return _error_response("Não foi possível gerar a pré-visualização da questão.", 400)
+
+
 @bp.route("/questions/image-description", methods=["POST"])
 @jwt_required()
 @require_feature("afirme_reading")

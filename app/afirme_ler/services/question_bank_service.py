@@ -94,7 +94,7 @@ _OPTIONAL_FIELDS = {
     "educationStageId": "education_stage_id",
 }
 
-DICTATION_TEXT_PARTS = ("title", "statement", "support")
+DICTATION_TEXT_PARTS = ("title", "statement", "support", "text")
 DICTATION_MARK_KEYS = frozenset((*DICTATION_TEXT_PARTS, "images", "options"))
 
 

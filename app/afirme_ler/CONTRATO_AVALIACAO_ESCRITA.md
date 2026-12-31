@@ -601,11 +601,13 @@ estar aplicada.
 Gera o caderno de questões na hora (A4) e devolve o arquivo. Não grava nada (nem no banco nem no
 armazenamento); chamar de novo gera de novo, já com as questões atuais do banco de questões.
 
-- `mode=student` (padrão): prova limpa, sem megafones e **sem** o estímulo do ditado
-  (palavra ou figura).
-- `mode=applicator`: inclui ícones de megafone nos campos marcados em `dictationMarks`
-  (override da avaliação, se houver; senão o da questão) e o **estímulo do ditado**
-  (palavra a ditar ou figura).
+- `mode=student` (padrão): prova limpa, sem megafones, sem o emoji 📢 e **sem** o
+  estímulo do ditado (palavra ou figura).
+- `mode=applicator`: inclui o megafone oficial (SVG) nos campos marcados em
+  `dictationMarks` (override da avaliação, se houver; senão o da questão) e o
+  **estímulo do ditado** (palavra a ditar ou figura). A marca opcional `text`
+  coloca o ícone no primeiro parágrafo do enunciado que não é comando. Parágrafo
+  que começava com 📢 também recebe o SVG. No máximo um ícone por parágrafo.
 
 Perfis: todos os do Afirme Ler, **inclusive `aplicador`** (quem imprime/aplica).
 

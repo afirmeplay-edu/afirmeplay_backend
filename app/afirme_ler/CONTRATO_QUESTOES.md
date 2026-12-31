@@ -492,13 +492,16 @@ Campo opcional na criação/edição e na resposta:
     "title": true,
     "statement": true,
     "support": false,
+    "text": true,
     "images": [0],
     "options": ["A", "C"]
   }
 }
 ```
 
-- `title` / `statement` / `support`: booleanos (só `true` é persistido).
+- `title` / `statement` / `support` / `text`: booleanos (só `true` é persistido).
+  `text` é opcional: o aplicador lê em voz alta o texto de leitura dentro do
+  enunciado (versos, poema, palavra ou lista). Questões sem a chave continuam válidas.
 - `images`: índices 0-based das imagens da questão.
 - `options`: letras A–H das alternativas a destacar (só `multipleChoice`).
 - Na avaliação escrita, `PUT /written-tests/<id>/questions` aceita override por item
